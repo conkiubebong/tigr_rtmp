@@ -1,0 +1,68 @@
+# tigr_rtmp
+
+- [Publish](#publish) - [Ingest](#ingest) - [rtmps](#rtmps) - [Sans-IO](#sans-io) - [Limits](#limits)
+
+Single threaded and non-blocking. Media bodies are FLV audio/video bodies from `tigr_flv`.
+
+## Publish
+
+```python
+from tigr_flv import avc_sequence_header, avc_frame, aac_sequence_header, AacConfig
+from tigr_rtmp.net import Publisher
+
+p: Publisher = Publisher("rtmp://127.0.0.1:1935/live/key", 1000)
+while not p.ready() and not p.failed():
+    p.step(10)
+if p.ready():
+    cfg: AacConfig = AacConfig()
+    p.send_audio(0, aac_sequence_header(cfg.encode()))
+    p.close()
+print(p.error())          # reconnecting = make a new Publisher after your own backoff
+```
+
+`send_video` / `send_audio` / `send_metadata` return False when the session is not publishing,
+or when more than `max_pending` bytes (12 MiB) are queued: drop until the next keyframe.
+`send` the AVC and AAC sequence headers first and again after every reconnect.
+`close()` waits (at most its timeout); `begin_close()` + `step()` does not.
+`redact_rtmp_url` hides the stream key in logs; `status_code()` is the server's status code.
+`fd()` / `wants_write()` let you wait in your own `Poller`.
+
+## Ingest
+
+```python
+from tigr_rtmp import EV_VIDEO, EV_END
+from tigr_rtmp.net import IngestServer, IngestPeer
+
+server: IngestServer = IngestServer("0.0.0.0:1935")   # server.err is "" when listening
+peer: IngestPeer = server.try_accept()                # peer.ok is False when nobody is there
+if peer.ok:
+    while not peer.done():
+        for e in peer.step(10):
+            if e.kind == EV_VIDEO:
+                print(e.timestamp_ms, len(e.data))
+    print("ended: " + peer.error())                   # "" after a clean unpublish
+server.close()
+```
+
+Every publisher is accepted by default and **there is no authentication**. To check the key, set
+`peer.session.auto_accept = False` and answer `EV_PUBLISH` (`e.app`, `e.stream`) with
+`peer.session.accept()` or `peer.session.reject("why")`, then `peer.flush_output()`.
+
+## rtmps
+
+`tigr_rtmp.rtmps.TlsPublisher(url, config)` has the `Publisher` methods; `config` is a
+`tls.ClientConfig` with server name, random `seed`, `now_ms` and optional `roots`.
+tigr_tls speaks **TLS 1.3 only**. There is no rtmps ingest adapter.
+
+## Sans-IO
+
+`PublishSession` / `IngestSession`: `feed(received)`, send `take_output()`; see `tests/test_rtmp.tg`.
+`ChunkReader` and `write_message` expose the chunk layer.
+
+## Limits
+
+- No playback (pull) client; `play` requests are refused.
+- No `user:password@` (authmod) authentication; keys in the stream name or query work.
+- "Simple" handshake only; no RTMPE, RTMPT, Enhanced RTMP negotiation.
+- Name lookup blocks on Windows (tigr_net `resolve_start`); use an IP address to avoid it.
+- Ingest messages up to 8 MiB.

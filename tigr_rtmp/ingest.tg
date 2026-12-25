@@ -1,0 +1,296 @@
+# Sans-IO ingest server for one publisher connection. feed() what arrives, send
+# take_output(), and drain take_events().
+
+from tigr_flv import AmfValue, AmfReader, amf_null, amf_number, get_u24, get_u32
+from .chunk import MSG_AUDIO, MSG_VIDEO, MSG_DATA_AMF0, MSG_DATA_AMF3, MSG_COMMAND_AMF0, MSG_COMMAND_AMF3, MSG_AGGREGATE
+from .core import Core, handshake_block, status_object, HANDSHAKE_SIZE
+
+EV_PUBLISH: int = 1
+EV_VIDEO: int = 2
+EV_AUDIO: int = 3
+EV_METADATA: int = 4
+EV_END: int = 5
+
+IN_HANDSHAKE: int = 0
+IN_CONNECTING: int = 1
+IN_CONNECTED: int = 2
+IN_REQUESTED: int = 3
+IN_PUBLISHING: int = 4
+IN_CLOSED: int = 5
+IN_FAILED: int = 6
+
+class IngestEvent:
+    """EV_PUBLISH: app / stream. EV_VIDEO / EV_AUDIO: `data` is an FLV body and
+    `timestamp_ms` the publisher clock with 32-bit wrap-around removed. EV_METADATA:
+    `meta`. EV_END: the publisher unpublished."""
+    kind: int
+    timestamp_ms: int
+    data: list[u8]
+    app: str
+    stream: str
+    meta: AmfValue
+
+    def __init__(self, kind: int) -> None:
+        self.kind = kind
+        self.timestamp_ms = 0
+        self.data = []
+        self.app = ""
+        self.stream = ""
+        self.meta = AmfValue(5)
+
+class IngestSession:
+    """With auto_accept False the caller answers EV_PUBLISH with accept() or reject()."""
+    core: Core
+    state: int
+    error: str
+    app: str
+    stream: str
+    auto_accept: bool
+    events: list[IngestEvent]
+    hs: list[u8]
+    hs_done: bool
+    published: bool
+    seed: int
+    stream_id: int
+    raw_time: int
+    time: int
+    timed: bool
+
+    def __init__(self, seed: int, max_message: int = 8388608) -> None:
+        self.core = Core(max_message)
+        self.state = IN_HANDSHAKE
+        self.error = ""
+        self.app = ""
+        self.stream = ""
+        self.auto_accept = True
+        self.events = []
+        self.hs = []
+        self.hs_done = False
+        self.published = False
+        self.seed = seed
+        self.stream_id = 1
+        self.raw_time = 0
+        self.time = 0
+        self.timed = False
+
+    def done(self) -> bool:
+        return self.state == IN_CLOSED or self.state == IN_FAILED
+
+    def take_output(self) -> list[u8]:
+        return self.core.take_output()
+
+    def take_events(self) -> list[IngestEvent]:
+        back: list[IngestEvent] = []
+        while len(self.events) > 0:
+            back.append(self.events.pop())
+        out: list[IngestEvent] = []
+        while len(back) > 0:
+            out.append(back.pop())
+        return out
+
+    def fail(self, why: str) -> None:
+        if not self.done():
+            self._end()
+            self.state = IN_FAILED
+            self.error = why
+
+    def _end(self) -> None:
+        if self.state == IN_PUBLISHING:
+            self.events.append(IngestEvent(EV_END))
+            self.state = IN_CONNECTED
+
+    def feed(self, data: list[u8]) -> None:
+        if self.done() or len(data) == 0:
+            return
+        if not self.hs_done:
+            self._handshake(data)
+        else:
+            self.core.account(len(data))
+            self.core.reader.feed(data)
+        while self.hs_done and not self.done() and self.core.reader.poll():
+            self._message()
+        if self.core.reader.err != "":
+            self.fail("protocol error: " + self.core.reader.err)
+
+    def _handshake(self, data: list[u8]) -> None:
+        before: int = len(self.hs)
+        self.hs.extend(data)
+        if int(self.hs[0]) != 3:
+            self.fail("not an RTMP client (bad handshake version)")
+            return
+        first: int = 1 + HANDSHAKE_SIZE
+        if before < first and len(self.hs) >= first:
+            self.core.out.append(u8(3))
+            self.core.out.extend(handshake_block(self.seed))
+            self.core.out.extend(self.hs[1:first])
+        need: int = first + HANDSHAKE_SIZE
+        if len(self.hs) < need:
+            return
+        rest: list[u8] = self.hs[need:len(self.hs)]
+        self.hs.clear()
+        self.hs_done = True
+        self.state = IN_CONNECTING
+        self.core.account(len(rest))
+        self.core.reader.feed(rest)
+
+    def _unwrap(self, raw: int) -> int:
+        if not self.timed:
+            self.timed = True
+            self.time = raw
+        else:
+            step: int = (raw - self.raw_time) & 4294967295
+            if step >= 2147483648:
+                step -= 4294967296
+            self.time += step
+        self.raw_time = raw
+        return self.time
+
+    def _media(self, kind: int, raw_time: int, data: list[u8]) -> None:
+        if self.state != IN_PUBLISHING:
+            return
+        e: IngestEvent = IngestEvent(kind)
+        e.timestamp_ms = self._unwrap(raw_time)
+        e.data = data[0:len(data)]
+        self.events.append(e)
+
+    def _message(self) -> None:
+        if self.core.control():
+            return
+        t: int = self.core.reader.msg.type_id
+        if t == MSG_VIDEO:
+            self._media(EV_VIDEO, self.core.reader.msg.timestamp, self.core.reader.msg.data)
+        elif t == MSG_AUDIO:
+            self._media(EV_AUDIO, self.core.reader.msg.timestamp, self.core.reader.msg.data)
+        elif t == MSG_DATA_AMF0 or t == MSG_DATA_AMF3:
+            start: int = 0
+            if t == MSG_DATA_AMF3:
+                start = 1
+            self._data(start)
+        elif t == MSG_AGGREGATE:
+            self._aggregate()
+        elif t == MSG_COMMAND_AMF0 or t == MSG_COMMAND_AMF3:
+            skip: int = 0
+            if t == MSG_COMMAND_AMF3:
+                skip = 1
+            self._command(skip)
+
+    def _aggregate(self) -> None:
+        """Sub-messages laid out like FLV tags; their times are relative to the first one."""
+        d: list[u8] = self.core.reader.msg.data[0:len(self.core.reader.msg.data)]
+        base: int = self.core.reader.msg.timestamp
+        first: int = -1
+        pos: int = 0
+        while pos + 11 <= len(d):
+            kind: int = int(d[pos])
+            size: int = get_u24(d, pos + 1)
+            ts: int = get_u24(d, pos + 4) | (int(d[pos + 7]) << 24)
+            if size > len(d) - pos - 11:
+                self.fail("truncated aggregate message")
+                return
+            if first < 0:
+                first = ts
+            when: int = (base + ts - first) & 4294967295
+            if kind == MSG_VIDEO:
+                self._media(EV_VIDEO, when, d[pos + 11:pos + 11 + size])
+            elif kind == MSG_AUDIO:
+                self._media(EV_AUDIO, when, d[pos + 11:pos + 11 + size])
+            pos += 15 + size
+
+    def _data(self, start: int) -> None:
+        if self.state != IN_PUBLISHING:
+            return
+        r: AmfReader = AmfReader(self.core.reader.msg.data, start)
+        name: AmfValue = r.read()
+        if name.text == "@setDataFrame":
+            name = r.read()
+        if name.text != "onMetaData" or not r.more():
+            return
+        meta: AmfValue = r.read()
+        if r.err != "" or not meta.is_object():
+            return          # bad metadata is not worth dropping the stream for
+        e: IngestEvent = IngestEvent(EV_METADATA)
+        e.meta = meta
+        self.events.append(e)
+
+    def _command(self, start: int) -> None:
+        r: AmfReader = AmfReader(self.core.reader.msg.data, start)
+        name: AmfValue = r.read()
+        number: AmfValue = AmfValue(5)
+        if r.more():
+            number = r.read()
+        if r.err != "" or not name.is_string():
+            self.fail("malformed command")
+            return
+        transaction: int = 0
+        if number.num >= 0.0 and number.num < 1000000.0:
+            transaction = int(number.num)
+        object: AmfValue = AmfValue(5)
+        if r.more():
+            object = r.read()
+        first: str = ""
+        if r.more():
+            arg: AmfValue = r.read()
+            if arg.is_string():
+                first = arg.text
+        command: str = name.text
+        if command == "connect":
+            if self.state != IN_CONNECTING or not object.is_object():
+                self.fail("unexpected connect")
+                return
+            self.app = object.get_str("app")
+            self.state = IN_CONNECTED
+            self.core.send_window_size()
+            self.core.send_peer_bandwidth()
+            self.core.set_out_chunk_size()
+            props: AmfValue = AmfValue(3)
+            props.set_str("fmsVer", "FMS/3,0,1,123")
+            props.set_num("capabilities", 31.0)
+            info: AmfValue = status_object("status", "NetConnection.Connect.Success", "Connection succeeded.")
+            info.set_num("objectEncoding", 0.0)
+            args: list[AmfValue] = [props, info]
+            self.core.command(0, "_result", transaction, args)
+        elif self.state == IN_CONNECTING:
+            self.fail("command before connect: " + command)
+        elif command == "createStream":
+            result: list[AmfValue] = [amf_null(), amf_number(1.0)]
+            self.core.command(0, "_result", transaction, result)
+        elif command == "releaseStream" or command == "FCPublish":
+            ok: list[AmfValue] = [amf_null()]
+            self.core.command(0, "_result", transaction, ok)
+        elif command == "publish":
+            if self.state != IN_CONNECTED or first == "":
+                self.fail("unexpected publish")
+                return
+            self.stream = first
+            self.stream_id = self.core.reader.msg.stream_id
+            self.state = IN_REQUESTED
+            e: IngestEvent = IngestEvent(EV_PUBLISH)
+            e.app = self.app
+            e.stream = self.stream
+            self.events.append(e)
+            if self.auto_accept:
+                self.accept()
+        elif command == "FCUnpublish" or command == "deleteStream" or command == "closeStream":
+            self._end()
+        elif command == "play":
+            self.reject("playback is not supported")
+
+    def accept(self) -> None:
+        if self.state != IN_REQUESTED:
+            return
+        self.state = IN_PUBLISHING
+        self.published = True
+        self.timed = False
+        self.core.send_stream_begin(self.stream_id)
+        args: list[AmfValue] = [amf_null(), status_object("status", "NetStream.Publish.Start", "Publishing " + self.stream)]
+        self.core.command(self.stream_id, "onStatus", 0, args)
+
+    def reject(self, why: str) -> None:
+        """Refuse the publish request; send take_output(), then close the transport."""
+        if self.done():
+            return
+        args: list[AmfValue] = [amf_null(), status_object("error", "NetStream.Publish.Unauthorized", why)]
+        self.core.command(self.stream_id, "onStatus", 0, args)
+        self._end()
+        self.state = IN_FAILED
+        self.error = "rejected: " + why

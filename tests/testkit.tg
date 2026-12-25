@@ -1,0 +1,50 @@
+# Minimal test kit: counts checks, prints failures, `finish()` exits 1 when anything failed.
+import sys
+
+class Kit:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+KIT: Kit = Kit()
+
+def check(ok: bool, name: str) -> None:
+    if ok:
+        KIT.passed += 1
+    else:
+        KIT.failed += 1
+        print("FAIL: " + name)
+
+def check_eq(got: int, want: int, name: str) -> None:
+    if got != want:
+        print("  got " + str(got) + " want " + str(want))
+    check(got == want, name)
+
+def check_str(got: str, want: str, name: str) -> None:
+    if got != want:
+        print("  got '" + got + "' want '" + want + "'")
+    check(got == want, name)
+
+def b(values: list[int]) -> list[u8]:
+    out: list[u8] = []
+    for v in values:
+        out.append(u8(v))
+    return out
+
+def same(a: list[u8], c: list[u8]) -> bool:
+    if len(a) != len(c):
+        return False
+    i: int = 0
+    while i < len(a):
+        if a[i] != c[i]:
+            return False
+        i += 1
+    return True
+
+def finish(suite: str) -> None:
+    print(suite + ": " + str(KIT.passed) + " passed, " + str(KIT.failed) + " failed")
+    if KIT.failed > 0:
+        sys.exit(1)

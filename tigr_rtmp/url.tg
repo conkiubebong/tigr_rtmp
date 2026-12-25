@@ -1,0 +1,117 @@
+# rtmp:// and rtmps:// URLs as used for publishing: rtmp://host[:port]/app[/more]/streamkey[?query]
+
+class RtmpUrl:
+    """`app` is every path segment but the last, `stream` the last one with the query.
+    `err` is "" for a usable URL."""
+    secure: bool
+    host: str
+    port: int
+    app: str
+    stream: str
+    err: str
+
+    def __init__(self) -> None:
+        self.secure = False
+        self.host = ""
+        self.port = 1935
+        self.app = ""
+        self.stream = ""
+        self.err = ""
+
+    def tc_url(self) -> str:
+        scheme: str = "rtmp://"
+        default: int = 1935
+        if self.secure:
+            scheme = "rtmps://"
+            default = 443
+        h: str = self.host
+        if ":" in h:
+            h = "[" + h + "]"
+        if self.port != default:
+            h = h + ":" + str(self.port)
+        return scheme + h + "/" + self.app
+
+def _bad(u: RtmpUrl, why: str) -> RtmpUrl:
+    u.err = why
+    return u
+
+def parse_rtmp_url(url: str) -> RtmpUrl:
+    u: RtmpUrl = RtmpUrl()
+    n: int = len(url)
+    i: int = 0
+    while i < n:
+        if ord(url[i]) <= 32 or ord(url[i]) == 127:
+            return _bad(u, "URL contains a space or control character")
+        i += 1
+    rest: str = ""
+    if url.startswith("rtmp://"):
+        rest = url[7:n]
+    elif url.startswith("rtmps://"):
+        u.secure = True
+        u.port = 443
+        rest = url[8:n]
+    else:
+        return _bad(u, "URL must start with rtmp:// or rtmps://")
+    slash: int = rest.find("/", 0)
+    if slash < 0:
+        return _bad(u, "URL has no /app/stream path")
+    authority: str = rest[0:slash]
+    path: str = rest[slash + 1:len(rest)]
+    if "@" in authority:
+        return _bad(u, "user:password@ authentication is not supported")
+    port_text: str = ""
+    if authority.startswith("["):
+        close: int = authority.find("]", 0)
+        if close < 0:
+            return _bad(u, "unterminated IPv6 address")
+        u.host = authority[1:close]
+        tail: str = authority[close + 1:len(authority)]
+        if tail != "":
+            if not tail.startswith(":"):
+                return _bad(u, "invalid address")
+            port_text = tail[1:len(tail)]
+    else:
+        colon: int = authority.find(":", 0)
+        if colon < 0:
+            u.host = authority
+        else:
+            u.host = authority[0:colon]
+            port_text = authority[colon + 1:len(authority)]
+    if u.host == "":
+        return _bad(u, "URL has no host")
+    if port_text != "":
+        port: int = 0
+        k: int = 0
+        while k < len(port_text):
+            d: int = ord(port_text[k]) - 48
+            if d < 0 or d > 9 or port > 65535:
+                return _bad(u, "invalid port")
+            port = port * 10 + d
+            k += 1
+        if port < 1 or port > 65535:
+            return _bad(u, "invalid port")
+        u.port = port
+    query: int = path.find("?", 0)
+    if query < 0:
+        query = len(path)
+    last: int = -1
+    j: int = 0
+    while j < query:
+        if ord(path[j]) == 47:
+            last = j
+        j += 1
+    if last <= 0 or last + 1 >= query:
+        return _bad(u, "URL needs both an application and a stream name")
+    u.app = path[0:last]
+    u.stream = path[last + 1:len(path)]
+    return u
+
+def redact_rtmp_url(url: str) -> str:
+    """The URL with the stream name, query and any user info replaced by ***, for logs."""
+    u: RtmpUrl = parse_rtmp_url(url)
+    if u.err != "":
+        cut: int = url.find("://", 0)
+        if cut < 0:
+            return "***"
+        return url[0:cut + 3] + "***"
+    return u.tc_url() + "/***"

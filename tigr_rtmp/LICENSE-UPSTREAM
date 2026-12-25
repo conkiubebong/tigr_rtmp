@@ -1,0 +1,4 @@
+No third-party code. Written from the public specifications:
+- Adobe "Real-Time Messaging Protocol (RTMP) specification" 1.0 (handshake, chunk stream, messages, commands)
+- Adobe Action Message Format AMF 0 (through tigr_flv)
+Interoperability was checked against ffmpeg as a black box.

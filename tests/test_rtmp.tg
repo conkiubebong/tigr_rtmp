@@ -1,0 +1,272 @@
+from testkit import check, check_eq, check_str, b, same, finish
+from tigr_flv import AmfValue, amf_ecma_array, amf_string, amf_number, amf_null, amf_encode, flv_tag
+from tigr_rtmp import ChunkReader, write_message, parse_rtmp_url, redact_rtmp_url, PublishSession, IngestSession, IngestEvent
+from tigr_rtmp import EV_PUBLISH, EV_VIDEO, EV_AUDIO, EV_METADATA, EV_END, PUB_PUBLISHING, PUB_FAILED, PUB_CLOSED, IN_FAILED, IN_PUBLISHING, IN_CONNECTED
+
+def pattern(n: int, seed: int) -> list[u8]:
+    out: list[u8] = []
+    i: int = 0
+    while i < n:
+        out.append(u8((i * 7 + seed) & 255))
+        i += 1
+    return out
+
+# ---- URLs
+def url_tests() -> None:
+    u = parse_rtmp_url("rtmp://a.example.com/live2/abcd-efgh?x=1/2")
+    check(u.err == "" and not u.secure and u.port == 1935, "plain url " + u.err)
+    check_str(u.app, "live2", "app")
+    check_str(u.stream, "abcd-efgh?x=1/2", "stream keeps query")
+    check_str(u.tc_url(), "rtmp://a.example.com/live2", "tcUrl")
+    s = parse_rtmp_url("rtmps://[::1]:8443/app/inst/key")
+    check(s.err == "" and s.secure and s.port == 8443 and s.host == "::1" and s.app == "app/inst" and s.stream == "key", "rtmps ipv6 " + s.err)
+    bad: list[str] = ["http://x/a/b", "rtmp://host", "rtmp://host/app", "rtmp://host/app/", "rtmp://:1/a/b", "rtmp://h:0/a/b", "rtmp://h:99999/a/b", "rtmp://h:1x/a/b", "rtmp://u:p@h/a/b", "rtmp://h /a/b", "rtmp://[::1/a/b"]
+    for t in bad:
+        check(parse_rtmp_url(t).err != "", "rejects " + t)
+    check_str(redact_rtmp_url("rtmp://h/live/SECRET?token=1"), "rtmp://h/live/***", "redaction")
+    check_str(redact_rtmp_url("rtmp://u:p@h/live/k"), "rtmp://***", "redaction of a bad url")
+
+# ---- chunk layer
+def read_all(r: ChunkReader, data: list[u8], step: int, sizes: list[int], times: list[int]) -> None:
+    pos: int = 0
+    while pos < len(data):
+        r.feed(data[pos:min(pos + step, len(data))])
+        pos += step
+        while r.poll():
+            sizes.append(len(r.msg.data))
+            times.append(r.msg.timestamp)
+
+def chunk_tests() -> None:
+    wire: list[u8] = []
+    write_message(wire, 6, 9, 1, 10, pattern(1000, 1), 128)
+    write_message(wire, 4, 8, 1, 16777215, pattern(300, 2), 128)        # extended timestamp
+    write_message(wire, 4, 8, 1, 4294967295, pattern(5, 3), 128)
+    for step in [1, 3, 127, 129, 100000]:
+        r: ChunkReader = ChunkReader(1000000)
+        sizes: list[int] = []
+        times: list[int] = []
+        read_all(r, wire, step, sizes, times)
+        check(r.err == "" and sizes == [1000, 300, 5] and times == [10, 16777215, 4294967295], "roundtrip step " + str(step) + " " + r.err)
+
+    # types 1, 2 and 3 headers, a 2-byte and 3-byte stream id, interleaving
+    h: list[u8] = b([3, 0, 0, 100, 0, 0, 2, 20, 1, 0, 0, 0, 1, 2])
+    h.extend(b([67, 0, 0, 10, 0, 0, 1, 20, 7]))
+    h.extend(b([131, 0, 0, 5, 8]))
+    h.extend(b([195, 9]))
+    h.extend(b([0, 1, 0, 0, 1, 0, 0, 1, 18, 1, 0, 0, 0, 4]))
+    h.extend(b([1, 1, 1, 0, 0, 2, 0, 0, 1, 18, 1, 0, 0, 0, 5]))
+    r2: ChunkReader = ChunkReader(1000)
+    s2: list[int] = []
+    t2: list[int] = []
+    read_all(r2, h, 1, s2, t2)
+    check(r2.err == "" and s2 == [2, 1, 1, 1, 1, 1] and t2 == [100, 110, 115, 120, 1, 2], "compressed headers " + r2.err)
+
+    il: list[u8] = b([4, 0, 0, 1, 0, 0, 200, 8, 1, 0, 0, 0])
+    il.extend(pattern(128, 0))
+    il.extend(b([6, 0, 0, 2, 0, 0, 1, 9, 1, 0, 0, 0, 77]))
+    il.extend(b([196]))
+    il.extend(pattern(72, 128))
+    r3: ChunkReader = ChunkReader(1000)
+    r3.feed(il)
+    check(r3.poll() and r3.msg.type_id == 9, "interleaved short message first")
+    check(r3.poll() and r3.msg.type_id == 8 and same(r3.msg.data, pattern(200, 0)), "then the long one")
+
+    # Set Chunk Size and Abort
+    sc: list[u8] = []
+    write_message(sc, 2, 1, 0, 0, b([0, 0, 1, 0]), 128)
+    write_message(sc, 6, 9, 1, 0, pattern(256, 0), 256)
+    r4: ChunkReader = ChunkReader(1000)
+    r4.feed(sc)
+    check(r4.poll() and len(r4.msg.data) == 256 and r4.chunk_size == 256, "set chunk size")
+    ab: list[u8] = b([4, 0, 0, 1, 0, 0, 200, 8, 1, 0, 0, 0])
+    ab.extend(pattern(128, 0))
+    write_message(ab, 2, 2, 0, 0, b([0, 0, 0, 4]), 128)
+    write_message(ab, 4, 8, 1, 3, pattern(4, 0), 128)
+    r5: ChunkReader = ChunkReader(1000)
+    r5.feed(ab)
+    check(r5.poll() and len(r5.msg.data) == 4 and r5.err == "" and r5.buffered == 0, "abort drops the partial message " + r5.err)
+
+    # hostile input
+    bad: list[list[u8]] = [b([195]), b([131, 0, 0, 1]), b([3, 0, 0, 0, 255, 255, 255, 9, 1, 0, 0, 0])]
+    zero: list[u8] = []
+    write_message(zero, 2, 1, 0, 0, b([0, 0, 0, 0]), 128)
+    bad.append(zero)
+    neg: list[u8] = []
+    write_message(neg, 2, 1, 0, 0, b([255, 255, 255, 255]), 128)
+    bad.append(neg)
+    mid: list[u8] = b([4, 0, 0, 1, 0, 0, 200, 8, 1, 0, 0, 0])
+    mid.extend(pattern(128, 0))
+    mid.extend(b([4, 0, 0, 1, 0, 0, 1, 8, 1, 0, 0, 0, 1]))
+    bad.append(mid)
+    many: list[u8] = []
+    i: int = 0
+    while i < 70:
+        many.extend(b([0, i, 0, 0, 0, 0, 0, 1, 9, 1, 0, 0, 0, 1]))
+        i += 1
+    bad.append(many)
+    k: int = 0
+    while k < len(bad):
+        rx: ChunkReader = ChunkReader(4096)
+        rx.feed(bad[k])
+        while rx.poll():
+            pass
+        check(rx.err != "", "hostile case " + str(k))
+        k += 1
+
+# ---- sessions wired to each other
+def pump(c: PublishSession, s: IngestSession, step: int, events: list[IngestEvent]) -> None:
+    round: int = 0
+    while round < 20:
+        a: list[u8] = c.take_output()
+        pos: int = 0
+        while pos < len(a):
+            s.feed(a[pos:min(pos + step, len(a))])
+            pos += step
+        z: list[u8] = s.take_output()
+        pos = 0
+        while pos < len(z):
+            c.feed(z[pos:min(pos + step, len(z))])
+            pos += step
+        for e in s.take_events():
+            copy: IngestEvent = IngestEvent(e.kind)
+            copy.timestamp_ms = e.timestamp_ms
+            copy.data = e.data[0:len(e.data)]
+            copy.app = e.app
+            copy.stream = e.stream
+            if e.kind == EV_METADATA:
+                copy.timestamp_ms = int(e.meta.get_num("width"))
+            events.append(copy)
+        if len(a) == 0 and len(z) == 0:
+            return
+        round += 1
+
+def session_tests() -> None:
+    for step in [1, 7, 4096]:
+        c: PublishSession = PublishSession(parse_rtmp_url("rtmp://h/live/key?t=1"), 5)
+        s: IngestSession = IngestSession(9)
+        ev: list[IngestEvent] = []
+        check(not c.send_video(0, b([1])), "no media before publishing")
+        pump(c, s, step, ev)
+        check(c.state == PUB_PUBLISHING and s.state == IN_PUBLISHING, "publishing, step " + str(step) + " " + c.error + s.error)
+        check(len(ev) == 1 and ev[0].kind == EV_PUBLISH and ev[0].app == "live" and ev[0].stream == "key?t=1", "publish event")
+        meta: AmfValue = amf_ecma_array()
+        meta.set_num("width", 640.0)
+        c.send_metadata(meta)
+        c.send_video(4294967290, pattern(20000, 4))
+        c.send_audio(4, pattern(9, 5))
+        ev.clear()
+        pump(c, s, step, ev)
+        check(len(ev) == 3 and ev[0].kind == EV_METADATA and ev[0].timestamp_ms == 640, "metadata")
+        if len(ev) == 3:
+            check(ev[1].kind == EV_VIDEO and same(ev[1].data, pattern(20000, 4)), "video bytes")
+            check(ev[2].kind == EV_AUDIO and ev[2].timestamp_ms - ev[1].timestamp_ms == 10, "timestamp wrap")
+        c.close()
+        ev.clear()
+        pump(c, s, step, ev)
+        check(c.state == PUB_CLOSED and len(ev) == 1 and ev[0].kind == EV_END and s.state == IN_CONNECTED, "unpublish")
+
+    # rejection reaches the client with the server's words
+    c2: PublishSession = PublishSession(parse_rtmp_url("rtmp://h/live/key"), 5)
+    s2: IngestSession = IngestSession(9)
+    s2.auto_accept = False
+    ev2: list[IngestEvent] = []
+    pump(c2, s2, 4096, ev2)
+    check(len(ev2) == 1 and not c2.publishing(), "waits for the decision")
+    s2.reject("bad stream key: forbidden")
+    pump(c2, s2, 4096, ev2)
+    check(c2.state == PUB_FAILED and c2.code == "NetStream.Publish.Unauthorized" and "forbidden" in c2.error, "rejected: " + c2.error)
+    check(s2.state == IN_FAILED, "server side failed")
+
+    # a bare notification (ffmpeg sends onFCPublish with no transaction id) is ignored
+    c6: PublishSession = PublishSession(parse_rtmp_url("rtmp://h/live/key"), 5)
+    s6: IngestSession = IngestSession(9)
+    ev6: list[IngestEvent] = []
+    pump(c6, s6, 4096, ev6)
+    note: list[u8] = []
+    amf_encode(note, amf_string("onFCPublish"))
+    push: list[u8] = []
+    write_message(push, 3, 20, 0, 0, note, 4096)
+    c6.feed(push)
+    check(c6.publishing(), "bare notification ignored: " + c6.error)
+
+    # aggregate message
+    c3: PublishSession = PublishSession(parse_rtmp_url("rtmp://h/live/key"), 5)
+    s3: IngestSession = IngestSession(9)
+    ev3: list[IngestEvent] = []
+    pump(c3, s3, 4096, ev3)
+    agg: list[u8] = flv_tag(9, 500, b([23, 1, 0, 0, 0]))
+    agg.extend(flv_tag(8, 523, b([175, 1, 2])))
+    wire: list[u8] = []
+    write_message(wire, 6, 22, 1, 1000, agg, 4096)
+    ev3.clear()
+    s3.feed(wire)
+    for e in s3.take_events():
+        ev3.append(IngestEvent(e.kind))
+        ev3[len(ev3) - 1].timestamp_ms = e.timestamp_ms
+    check(len(ev3) == 2 and ev3[0].timestamp_ms == 1000 and ev3[1].timestamp_ms == 1023, "aggregate")
+
+    # bad handshakes and commands
+    s4: IngestSession = IngestSession(1)
+    s4.feed(b([71, 69, 84]))
+    check(s4.state == IN_FAILED, "HTTP request rejected")
+    c4: PublishSession = PublishSession(parse_rtmp_url("rtmp://h/live/key"), 5)
+    c4.feed(b([6]))
+    check(c4.state == PUB_FAILED, "bad server version")
+    c5: PublishSession = PublishSession(parse_rtmp_url("nonsense"), 5)
+    check(c5.state == PUB_FAILED and len(c5.take_output()) == 0, "bad url session")
+
+# ---- random corruption of a whole recorded publisher conversation never traps
+def fuzz_tests() -> None:
+    c: PublishSession = PublishSession(parse_rtmp_url("rtmp://h/live/key"), 5)
+    s: IngestSession = IngestSession(9)
+    to_server: list[u8] = []
+    to_client: list[u8] = []
+    round: int = 0
+    while round < 8:
+        a: list[u8] = c.take_output()
+        to_server.extend(a)
+        s.feed(a)
+        z: list[u8] = s.take_output()
+        to_client.extend(z)
+        c.feed(z)
+        round += 1
+    meta: AmfValue = amf_ecma_array()
+    meta.set_num("width", 1.0)
+    c.send_metadata(meta)
+    c.send_video(1, pattern(300, 0))
+    c.send_audio(2, pattern(30, 0))
+    c.close()
+    to_server.extend(c.take_output())
+    seed: int = 7
+    n: int = 0
+    while n < 4000:
+        server_side: bool = (n & 1) == 0
+        data: list[u8] = []
+        if server_side:
+            data = to_server[0:len(to_server)]
+        else:
+            data = to_client[0:len(to_client)]
+        k: int = 0
+        while k < 1 + n % 5:
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            at: int = 3073 + (seed >> 7) % (len(data) - 3073)
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            data[at] = u8((seed >> 9) & 255)
+            k += 1
+        if server_side:
+            sx: IngestSession = IngestSession(9)
+            sx.feed(data)
+            sx.take_events()
+            sx.take_output()
+        else:
+            cx: PublishSession = PublishSession(parse_rtmp_url("rtmp://h/live/key"), 5)
+            cx.feed(data)
+            cx.take_output()
+        n += 1
+    check(True, "fuzz survived")
+
+url_tests()
+chunk_tests()
+session_tests()
+fuzz_tests()
+finish("test_rtmp")

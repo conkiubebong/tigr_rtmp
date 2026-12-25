@@ -1,0 +1,259 @@
+# rtmp:// over tigr_net: a publishing client and an ingest server, single threaded and
+# non-blocking. Call step() from your loop; reconnecting is the caller's job.
+
+from tigr_net import Conn, Listener, listen, now_ms, sleep_ms, err_name
+from tigr_flv import AmfValue
+from .link import Link
+from .url import RtmpUrl, parse_rtmp_url
+from .publish import PublishSession, PUB_FAILED
+from .ingest import IngestSession, IngestEvent, IN_PUBLISHING, IN_CLOSED
+
+class Publisher:
+    """One publishing attempt. step() until ready(), then send_video / send_audio; when
+    failed() is True read error() and make a new Publisher."""
+    link: Link
+    session: PublishSession
+    open_timeout_ms: int
+    stall_timeout_ms: int
+    max_pending: int
+    started: int
+    closing: int
+    fin_sent: bool
+    finished: bool
+
+    def __init__(self, url: str, open_timeout_ms: int = 8000) -> None:
+        self.link = Link()
+        self.session = PublishSession(RtmpUrl(), 0)
+        self.open_timeout_ms = open_timeout_ms
+        self.stall_timeout_ms = 6000
+        self.max_pending = 12582912
+        self.started = now_ms()
+        self.closing = -1
+        self.fin_sent = False
+        self.finished = False
+        if url != "":
+            u: RtmpUrl = parse_rtmp_url(url)
+            self.begin(u, u.err == "" and not u.secure)
+            if u.err == "" and u.secure:
+                self.session.fail("rtmps:// needs tigr_rtmp.rtmps.TlsPublisher")
+
+    def begin(self, u: RtmpUrl, connect: bool) -> None:
+        """Used by the constructors: a fresh session for u, connecting when asked to."""
+        self.session = PublishSession(u, now_ms())
+        if connect:
+            self.link.connect(u.host, u.port)
+
+    def ready(self) -> bool:
+        return self.session.publishing() and not self.finished
+
+    def failed(self) -> bool:
+        return self.session.state == PUB_FAILED
+
+    def done(self) -> bool:
+        """The socket is closed (after close() or a failure)."""
+        return self.finished
+
+    def error(self) -> str:
+        return self.session.error
+
+    def status_code(self) -> str:
+        return self.session.code
+
+    def pending_bytes(self) -> int:
+        """Bytes queued and not yet taken by the kernel."""
+        return self.link.pending() + len(self.session.core.out)
+
+    def _end(self) -> None:
+        self.link.close()
+        self.finished = True
+
+    def _pump(self) -> None:
+        if not self.link.connect_step():
+            if self.link.err != "" and self.link.conn.fd < 0:
+                self.session.fail(self.link.err)
+            return
+        self.session.feed(self.link.read())
+        self.link.send(self.session.take_output())
+        self.link.flush()
+
+    def step(self, wait_ms: int = 0) -> None:
+        """Do the I/O that is possible now, waiting at most wait_ms for the socket."""
+        if self.finished:
+            return
+        if wait_ms > 0:
+            if self.link.conn.fd < 0:
+                sleep_ms(min(wait_ms, 5))
+            else:
+                self.link.wait(wait_ms)
+        self._pump()
+        self.check()
+
+    def check(self) -> None:
+        """Deadlines and end-of-connection handling after the I/O of one step."""
+        if self.finished:
+            return
+        now: int = now_ms()
+        if self.closing >= 0:
+            if self.link.eof or self.link.err != "" or now >= self.closing:
+                self._end()
+            elif self.link.pending() == 0 and not self.fin_sent:
+                # keep reading until the server closes too: closing with unread data resets
+                self.link.finish_sending()
+                self.fin_sent = True
+                self.closing = min(self.closing, now + 1000)
+            return
+        if not self.session.done():
+            if self.link.err != "":
+                self.session.fail(self.link.err)
+            elif self.link.eof:
+                self.session.fail("connection closed by the server")
+            elif not self.session.publishing() and now - self.started > self.open_timeout_ms:
+                self.session.fail("timed out opening the RTMP session")
+            elif self.link.pending() > 0 and now - self.link.last_write > self.stall_timeout_ms:
+                self.session.fail("send stalled (timeout)")
+        if self.session.done():
+            self._end()
+
+    def fd(self) -> int:
+        """The socket, for the caller's Poller (-1 before it exists)."""
+        return self.link.fd()
+
+    def wants_write(self) -> bool:
+        return not self.finished and (not self.link.open or self.link.pending() > 0)
+
+    def _accepting(self) -> bool:
+        return self.closing < 0 and not self.finished and self.pending_bytes() <= self.max_pending
+
+    def _queued(self, ok: bool) -> bool:
+        if ok:
+            self.link.send(self.session.take_output())
+            self.link.flush()
+        return ok
+
+    def send_video(self, timestamp_ms: int, body: list[u8]) -> bool:
+        """False when not publishing or more than max_pending bytes are queued (the peer is
+        too slow): drop until the next keyframe."""
+        if not self._accepting():
+            return False
+        return self._queued(self.session.send_video(timestamp_ms, body))
+
+    def send_audio(self, timestamp_ms: int, body: list[u8]) -> bool:
+        if not self._accepting():
+            return False
+        return self._queued(self.session.send_audio(timestamp_ms, body))
+
+    def send_metadata(self, meta: AmfValue) -> bool:
+        if not self._accepting():
+            return False
+        return self._queued(self.session.send_metadata(meta))
+
+    def begin_close(self, timeout_ms: int = 4000) -> None:
+        """Unpublish; keep calling step() until done()."""
+        if self.finished or self.closing >= 0:
+            return
+        if not self.link.open:
+            self.session.close()
+            self._end()
+            return
+        self.session.close()
+        self.link.send(self.session.take_output())
+        self.closing = now_ms() + timeout_ms
+
+    def close(self, timeout_ms: int = 4000) -> None:
+        """begin_close() and wait for it to finish."""
+        self.begin_close(timeout_ms)
+        while not self.finished:
+            self.step(10)
+
+class IngestPeer:
+    """One accepted publisher connection. `ok` is False for the "nobody there" result."""
+    link: Link
+    session: IngestSession
+    ok: bool
+    open_timeout_ms: int
+    stall_timeout_ms: int
+    started: int
+    finished: bool
+
+    def __init__(self, conn: Conn, ok: bool) -> None:
+        self.link = Link()
+        self.session = IngestSession(now_ms())
+        self.ok = ok
+        self.open_timeout_ms = 8000
+        self.stall_timeout_ms = 6000
+        self.started = now_ms()
+        self.finished = not ok
+        if ok:
+            self.link.adopt(conn)
+
+    def done(self) -> bool:
+        return self.finished
+
+    def error(self) -> str:
+        return self.session.error
+
+    def step(self, wait_ms: int = 0) -> list[IngestEvent]:
+        """Do the I/O that is possible now and return the new events. After done(), error()
+        is "" for a publisher that unpublished and left."""
+        if self.finished:
+            return self.session.take_events()
+        if wait_ms > 0:
+            self.link.wait(wait_ms)
+        self.session.feed(self.link.read())
+        self.link.send(self.session.take_output())
+        self.link.flush()
+        now: int = now_ms()
+        if not self.session.done():
+            publishing: bool = self.session.state == IN_PUBLISHING
+            if self.link.eof or self.link.err != "":
+                if self.session.published and not publishing:
+                    self.session.state = IN_CLOSED      # unpublished, then left
+                else:
+                    why: str = self.link.err
+                    if why == "":
+                        why = "publisher disconnected"
+                    self.session.fail(why)
+            elif not self.session.published and now - self.started > self.open_timeout_ms:
+                self.session.fail("timed out before publishing")
+            elif publishing and now - self.link.last_read > self.stall_timeout_ms:
+                self.session.fail("publisher stalled (timeout)")
+            elif self.link.pending() > 1048576:
+                self.session.fail("publisher does not read")
+        if self.session.done():
+            self.close()
+        return self.session.take_events()
+
+    def flush_output(self) -> None:
+        """Push answers queued by session.accept() / reject() without waiting for step()."""
+        self.link.send(self.session.take_output())
+        self.link.flush()
+
+    def close(self) -> None:
+        if self.finished:
+            return
+        self.flush_output()
+        self.link.close()
+        self.finished = True
+
+class IngestServer:
+    """Listens on "host:port". `err` is "" when listening; `port` is the bound port."""
+    listener: Listener
+    err: str
+    port: int
+
+    def __init__(self, address: str) -> None:
+        self.listener = listen(address, 8)
+        self.err = ""
+        self.port = 0
+        if self.listener.err != 0:
+            self.err = "listen failed: " + err_name(self.listener.err)
+        else:
+            self.port = self.listener.addr().port
+
+    def try_accept(self) -> IngestPeer:
+        c: Conn = self.listener.try_accept()
+        ok: bool = c.err == 0
+        return IngestPeer(c, ok)
+
+    def close(self) -> None:
+        self.listener.close()

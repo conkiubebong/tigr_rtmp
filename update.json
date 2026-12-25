@@ -1,0 +1,12 @@
+{
+  "name": "tigr_rtmp",
+  "description": "RTMP publish client and ingest server: sans-IO core, non-blocking tigr_net adapter, rtmps publishing over tigr_tls.",
+  "summary": "RTMP publisher and single-publisher ingest sessions (sans-IO) with non-blocking tigr_net adapters and TLS 1.3 rtmps publishing.",
+  "domain": "video-audio",
+  "use_when": "Use it to publish a live stream to an RTMP or RTMPS server or to receive one from a publisher; it has no playback client, and for FLV files use tigr_flv.",
+  "keywords": ["rtmp", "rtmps", "streaming", "publish", "ingest", "live video"],
+  "latest": "",
+  "versions": {},
+  "imports": ["tigr_rtmp"],
+  "verified_targets": ["windows-x64"]
+}

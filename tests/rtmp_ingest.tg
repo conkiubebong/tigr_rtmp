@@ -1,0 +1,56 @@
+# Interop tool: accept one publisher and write what it sends to an FLV file.
+#   rtmp_ingest PORT OUT.flv
+import sys
+from tigrfs_windows import write_file
+from tigr_flv import flv_header, flv_tag, on_metadata, TAG_VIDEO, TAG_AUDIO, TAG_SCRIPT
+from tigr_net import now_ms
+from tigr_rtmp import EV_PUBLISH, EV_VIDEO, EV_AUDIO, EV_METADATA, EV_END
+from tigr_rtmp.net import IngestServer, IngestPeer
+
+def fail(why: str) -> None:
+    print("FAIL " + why)
+    sys.exit(1)
+
+def main() -> None:
+    server: IngestServer = IngestServer("127.0.0.1:" + sys.argv[1])
+    if server.err != "":
+        fail(server.err)
+    print("listening")
+    started: int = now_ms()
+    peer: IngestPeer = server.try_accept()
+    while not peer.ok:
+        if now_ms() - started > 20000:
+            fail("nobody connected")
+        peer = server.try_accept()
+    out: list[u8] = flv_header(True, True)
+    video: int = 0
+    audio: int = 0
+    ended: bool = False
+    last: int = 0
+    while True:
+        finished: bool = peer.done()
+        for e in peer.step(10):
+            if e.kind == EV_PUBLISH:
+                print("publish app=" + e.app + " stream=" + e.stream)
+            elif e.kind == EV_METADATA:
+                out.extend(flv_tag(TAG_SCRIPT, 0, on_metadata(e.meta)))
+            elif e.kind == EV_VIDEO:
+                out.extend(flv_tag(TAG_VIDEO, e.timestamp_ms, e.data))
+                video += 1
+                last = e.timestamp_ms
+            elif e.kind == EV_AUDIO:
+                out.extend(flv_tag(TAG_AUDIO, e.timestamp_ms, e.data))
+                audio += 1
+            elif e.kind == EV_END:
+                ended = True
+        if finished:
+            break
+    plain: list[int] = []
+    for octet in out:
+        plain.append(int(octet))
+    write_file(sys.argv[2], plain)
+    if peer.error() != "" or not ended:
+        fail("ended=" + str(ended) + " " + peer.error())
+    print("OK received video " + str(video) + " audio " + str(audio) + " last ms " + str(last))
+
+main()

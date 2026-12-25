@@ -1,0 +1,51 @@
+# Interop tool: publish an FLV file.  rtmp_push IN.flv URL [OFFSET_MS]
+import sys
+from tigrfs_windows import read_file
+from tigr_flv import FlvDemuxer, FlvTag, AmfReader, TAG_VIDEO, TAG_AUDIO, TAG_SCRIPT
+from tigr_net import now_ms
+from tigr_rtmp.net import Publisher
+
+def fail(why: str) -> None:
+    print("FAIL " + why)
+    sys.exit(1)
+
+def main() -> None:
+    d: FlvDemuxer = FlvDemuxer()
+    data: list[u8] = []
+    for octet in read_file(sys.argv[1]):
+        data.append(u8(octet))
+    d.feed(data)
+    offset: int = 0
+    if len(sys.argv) > 3:
+        offset = int(sys.argv[3])
+    p: Publisher = Publisher(sys.argv[2])
+    while not p.ready():
+        p.step(10)
+        if p.failed():
+            fail(p.error())
+    video: int = 0
+    audio: int = 0
+    while d.ready():
+        t: FlvTag = d.next()
+        sent: bool = True
+        if t.kind == TAG_SCRIPT:
+            r: AmfReader = AmfReader(t.data, 0)
+            r.read()
+            meta = r.read()
+            sent = p.send_metadata(meta)
+        elif t.kind == TAG_VIDEO:
+            sent = p.send_video(t.timestamp + offset, t.data)
+            video += 1
+        elif t.kind == TAG_AUDIO:
+            sent = p.send_audio(t.timestamp + offset, t.data)
+            audio += 1
+        if not sent:
+            fail("send refused: " + p.error())
+        p.step(1)
+    started: int = now_ms()
+    p.close()
+    if p.failed():
+        fail(p.error())
+    print("OK sent video " + str(video) + " audio " + str(audio) + " close ms " + str(now_ms() - started))
+
+main()

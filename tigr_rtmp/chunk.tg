@@ -1,0 +1,244 @@
+# RTMP chunk stream (Adobe RTMP specification 1.0, section 5.3): bounded, incremental
+# reassembly of messages from arbitrary fragments, and the chunk writer.
+
+from tigr_flv import put_u8, put_u16, put_u24, put_u32, get_u24, get_u32
+
+MSG_SET_CHUNK_SIZE: int = 1
+MSG_ABORT: int = 2
+MSG_ACK: int = 3
+MSG_USER_CONTROL: int = 4
+MSG_WINDOW_ACK_SIZE: int = 5
+MSG_SET_PEER_BANDWIDTH: int = 6
+MSG_AUDIO: int = 8
+MSG_VIDEO: int = 9
+MSG_DATA_AMF3: int = 15
+MSG_COMMAND_AMF3: int = 17
+MSG_DATA_AMF0: int = 18
+MSG_COMMAND_AMF0: int = 20
+MSG_AGGREGATE: int = 22
+
+MAX_CHUNK_STREAMS: int = 64
+
+class Message:
+    """One reassembled message. `timestamp` is the raw 32-bit millisecond clock."""
+    type_id: int
+    stream_id: int
+    timestamp: int
+    data: list[u8]
+
+    def __init__(self) -> None:
+        self.type_id = 0
+        self.stream_id = 0
+        self.timestamp = 0
+        self.data = []
+
+class _Stream:
+    """Header state of one chunk stream id."""
+    timestamp: int
+    delta: int
+    length: int
+    type_id: int
+    stream_id: int
+    extended: bool
+    data: list[u8]
+
+    def __init__(self) -> None:
+        self.timestamp = 0
+        self.delta = 0
+        self.length = 0
+        self.type_id = 0
+        self.stream_id = 0
+        self.extended = False
+        self.data = []
+
+class ChunkReader:
+    """feed() bytes, then call poll() until it returns False; each True leaves a message
+    in `msg`. Set Chunk Size and Abort are applied here. After a protocol error `err` is set."""
+    buf: list[u8]
+    pos: int
+    chunk_size: int
+    max_message: int
+    buffered: int
+    err: str
+    msg: Message
+    ids: dict[int, int]
+    streams: list[_Stream]
+
+    def __init__(self, max_message: int) -> None:
+        self.buf = []
+        self.pos = 0
+        self.chunk_size = 128
+        self.max_message = max_message
+        self.buffered = 0
+        self.err = ""
+        self.msg = Message()
+        self.ids = {}
+        self.streams = []
+
+    def feed(self, data: list[u8]) -> None:
+        if self.err != "":
+            return
+        if self.pos > 0:
+            del self.buf[0:self.pos]
+            self.pos = 0
+        self.buf.extend(data)
+
+    def _fail(self, why: str) -> bool:
+        self.err = why
+        self.buf.clear()
+        self.pos = 0
+        return False
+
+    def poll(self) -> bool:
+        while self.err == "":
+            r: int = self._chunk()
+            if r == 0:
+                return False
+            if r == 2:
+                t: int = self.msg.type_id
+                if t == MSG_SET_CHUNK_SIZE:
+                    if len(self.msg.data) < 4:
+                        return self._fail("short Set Chunk Size")
+                    size: int = get_u32(self.msg.data, 0)
+                    if size < 1 or size > 2147483647:
+                        return self._fail("invalid chunk size")
+                    self.chunk_size = min(size, 16777215)
+                elif t == MSG_ABORT:
+                    if len(self.msg.data) < 4:
+                        return self._fail("short Abort")
+                    self._abort(get_u32(self.msg.data, 0))
+                else:
+                    return True
+        return False
+
+    def _abort(self, csid: int) -> None:
+        if csid in self.ids:
+            i: int = self.ids[csid]
+            self.buffered -= len(self.streams[i].data)
+            self.streams[i].data.clear()
+
+    def _chunk(self) -> int:
+        """Consume one chunk: 0 need more bytes (or error), 1 consumed, 2 message complete."""
+        p: int = self.pos
+        have: int = len(self.buf) - p
+        if have < 1:
+            return 0
+        fmt: int = int(self.buf[p]) >> 6
+        csid: int = int(self.buf[p]) & 63
+        head: int = 1
+        if csid == 0:
+            if have < 2:
+                return 0
+            csid = 64 + int(self.buf[p + 1])
+            head = 2
+        elif csid == 1:
+            if have < 3:
+                return 0
+            csid = 64 + int(self.buf[p + 1]) + 256 * int(self.buf[p + 2])
+            head = 3
+        sizes: list[int] = [11, 7, 3, 0]
+        size: int = sizes[fmt]
+        if have < head + size:
+            return 0
+        index: int = -1
+        if csid in self.ids:
+            index = self.ids[csid]
+        elif fmt >= 2:
+            self._fail("chunk stream " + str(csid) + " starts without a full header")
+            return 0
+        else:
+            if len(self.streams) >= MAX_CHUNK_STREAMS:
+                self._fail("too many chunk streams")
+                return 0
+            index = len(self.streams)
+            self.streams.append(_Stream())
+            self.ids[csid] = index
+        pending: int = len(self.streams[index].data)
+        if pending > 0 and fmt != 3:
+            self._fail("new header inside a partial message")
+            return 0
+        at: int = p + head
+        field: int = 0
+        extended: bool = self.streams[index].extended
+        length: int = self.streams[index].length
+        if fmt <= 2:
+            field = get_u24(self.buf, at)
+            extended = field == 16777215
+        if fmt <= 1:
+            length = get_u24(self.buf, at + 3)
+        ext_size: int = 0
+        if extended:
+            ext_size = 4
+        if have < head + size + ext_size:
+            return 0
+        if extended and fmt <= 2:
+            field = get_u32(self.buf, at + size)
+        if length > self.max_message:
+            self._fail("message of " + str(length) + " bytes exceeds the limit")
+            return 0
+        payload: int = min(self.chunk_size, length - pending)
+        total: int = head + size + ext_size + payload
+        if have < total:
+            return 0
+        # the whole chunk is here: commit the header
+        if fmt <= 1:
+            self.streams[index].length = length
+            self.streams[index].type_id = int(self.buf[at + 6])
+        if fmt == 0:
+            self.streams[index].stream_id = int(self.buf[at + 7]) | (int(self.buf[at + 8]) << 8) | (int(self.buf[at + 9]) << 16) | (int(self.buf[at + 10]) << 24)
+            self.streams[index].timestamp = field
+            self.streams[index].delta = field
+        elif fmt <= 2:
+            self.streams[index].delta = field
+            self.streams[index].timestamp = (self.streams[index].timestamp + field) & 4294967295
+        elif pending == 0:
+            self.streams[index].timestamp = (self.streams[index].timestamp + self.streams[index].delta) & 4294967295
+        self.streams[index].extended = extended
+        start: int = p + total - payload
+        self.streams[index].data.extend(self.buf[start:p + total])
+        self.buffered += payload
+        self.pos = p + total
+        if len(self.streams[index].data) < length:
+            if self.buffered > 2 * self.max_message:
+                self._fail("too many partial messages")
+                return 0
+            return 1
+        m: Message = Message()
+        m.type_id = self.streams[index].type_id
+        m.stream_id = self.streams[index].stream_id
+        m.timestamp = self.streams[index].timestamp
+        m.data = self.streams[index].data[0:length]
+        self.streams[index].data.clear()
+        self.buffered -= length
+        self.msg = m
+        return 2
+
+def write_message(out: list[u8], csid: int, type_id: int, stream_id: int, timestamp: int, data: list[u8], chunk_size: int) -> None:
+    """Append one message as a type 0 chunk plus type 3 continuations. csid is 2..63."""
+    ts: int = timestamp & 4294967295
+    extended: bool = ts >= 16777215
+    put_u8(out, csid)
+    if extended:
+        put_u24(out, 16777215)
+    else:
+        put_u24(out, ts)
+    put_u24(out, len(data))
+    put_u8(out, type_id)
+    put_u8(out, stream_id)
+    put_u8(out, stream_id >> 8)
+    put_u8(out, stream_id >> 16)
+    put_u8(out, stream_id >> 24)
+    if extended:
+        put_u32(out, ts)
+    n: int = len(data)
+    if n <= chunk_size:
+        out.extend(data)
+        return
+    out.extend(data[0:chunk_size])
+    pos: int = chunk_size
+    while pos < n:
+        put_u8(out, 192 | csid)
+        if extended:
+            put_u32(out, ts)
+        out.extend(data[pos:min(pos + chunk_size, n)])
+        pos += chunk_size

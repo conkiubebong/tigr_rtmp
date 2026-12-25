@@ -1,0 +1,176 @@
+# A non-blocking byte pipe over tigr_net with an output queue: connect without waiting,
+# flush what the kernel takes, read what has arrived.
+
+from tigr_net import Conn, SockAddr, SockOpts, ResolveJob, resolve_start, dial_begin, wait_fd, now_ms, err_name, EV_READ, EV_WRITE, NET_E_WOULDBLOCK, NET_E_INTR
+
+READ_SIZE: int = 65536
+READS_PER_STEP: int = 16
+
+class Link:
+    """`open` once connected; `err` non-empty once unusable; `eof` after the peer's FIN.
+    Name lookup uses tigr_net resolve_start, which blocks on Windows."""
+    conn: Conn
+    job: ResolveJob
+    port: int
+    index: int
+    resolving: bool
+    open: bool
+    eof: bool
+    closed: bool
+    err: str
+    queue: list[u8]
+    sent: int
+    buf: list[u8]
+    last_read: int
+    last_write: int
+
+    def __init__(self) -> None:
+        self.conn = Conn(-1, 0)
+        self.job = ResolveJob("")
+        self.port = 0
+        self.index = 0
+        self.resolving = False
+        self.open = False
+        self.eof = False
+        self.closed = False
+        self.err = ""
+        self.queue = []
+        self.sent = 0
+        self.buf = []
+        self.last_read = now_ms()
+        self.last_write = self.last_read
+
+    def connect(self, host: str, port: int) -> None:
+        self.port = port
+        self.job = resolve_start(host)
+        self.resolving = True
+
+    def adopt(self, conn: Conn) -> None:
+        """Use an accepted connection."""
+        self.conn = conn
+        self.open = True
+
+    def pending(self) -> int:
+        return len(self.queue) - self.sent
+
+    def fd(self) -> int:
+        return self.conn.fd
+
+    def send(self, data: list[u8]) -> None:
+        if len(data) == 0 or self.closed:
+            return
+        if self.pending() == 0:
+            self.last_write = now_ms()
+            self.queue.clear()
+            self.sent = 0
+        elif self.sent >= 1048576 and self.sent * 2 >= len(self.queue):
+            del self.queue[0:self.sent]
+            self.sent = 0
+        self.queue.extend(data)
+
+    def _dial(self) -> None:
+        """Start connecting to the next resolved address."""
+        while True:
+            rs = self.job.result()
+            if self.index >= len(rs.ips):
+                if self.err == "":
+                    self.err = "cannot resolve or reach the host"
+                return
+            target: SockAddr = SockAddr(rs.ips[self.index].copy(), self.port)
+            self.index += 1
+            self.conn = dial_begin(target, SockOpts())
+            if self.conn.err == 0:
+                self.err = ""
+                return
+            self.err = "connect failed: " + err_name(self.conn.err)
+
+    def connect_step(self) -> bool:
+        """Advance name lookup and connection; True once open."""
+        if self.open:
+            return True
+        if self.closed:
+            return False
+        if self.resolving:
+            r: int = self.job.poll()
+            if r == 0:
+                return False
+            self.resolving = False
+            self._dial()
+        if self.conn.fd < 0:
+            return False
+        c: int = self.conn.finish_connect()
+        if c == 0:
+            self.open = True
+            self.last_read = now_ms()
+            self.last_write = self.last_read
+            return True
+        if c < 0:
+            self.err = "connect failed: " + err_name(c)
+            self.conn.close()
+            self._dial()
+        return False
+
+    def flush(self) -> None:
+        while self.open and not self.closed and self.pending() > 0:
+            n: int = self.conn.try_write(self.queue, self.sent, self.pending())
+            if n > 0:
+                self.sent += n
+                self.last_write = now_ms()
+            elif n == -NET_E_WOULDBLOCK or n == 0:
+                return
+            elif n != -NET_E_INTR:
+                if self.err == "":
+                    self.err = "send failed: " + err_name(n)
+                self.queue.clear()
+                self.sent = 0
+                return
+
+    def read(self) -> list[u8]:
+        """The bytes available now ([] when none); sets eof / err."""
+        out: list[u8] = []
+        if not self.open or self.closed or self.eof:
+            return out
+        while len(self.buf) < READ_SIZE:
+            self.buf.append(u8(0))
+        i: int = 0
+        while i < READS_PER_STEP:
+            n: int = self.conn.try_read(self.buf, 0, READ_SIZE)
+            if n > 0:
+                out.extend(self.buf[0:n])
+                self.last_read = now_ms()
+            elif n == 0:
+                self.eof = True
+                break
+            else:
+                if n != -NET_E_WOULDBLOCK and n != -NET_E_INTR:
+                    self.eof = True
+                    if self.err == "":
+                        self.err = "receive failed: " + err_name(n)
+                break
+            i += 1
+        return out
+
+    def wait(self, timeout_ms: int) -> None:
+        """Sleep until the socket can make progress or the time passes."""
+        if timeout_ms <= 0:
+            return
+        if self.conn.fd < 0 or self.closed or self.eof:
+            wait_fd(-1, 0, 0)
+            return
+        events: int = EV_READ
+        if self.pending() > 0 or not self.open:
+            events = events | EV_WRITE
+        wait_fd(self.conn.fd, events, timeout_ms)
+
+    def finish_sending(self) -> None:
+        self.conn.shutdown_write()
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self.open = False
+        self.queue.clear()
+        self.sent = 0
+        if self.conn.fd >= 0:
+            self.conn.close()

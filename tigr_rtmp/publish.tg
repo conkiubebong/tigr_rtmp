@@ -1,0 +1,205 @@
+# Sans-IO publishing client. Send take_output(), feed() what arrives, and send media
+# once `state` is PUB_PUBLISHING.
+
+from tigr_flv import AmfValue, AmfReader, amf_string, amf_null, amf_object, amf_ecma_array, amf_encode, TAG_AUDIO
+from .chunk import MSG_AUDIO, MSG_VIDEO, MSG_DATA_AMF0, MSG_COMMAND_AMF0, MSG_COMMAND_AMF3
+from .core import Core, handshake_block, HANDSHAKE_SIZE, CSID_AUDIO, CSID_VIDEO, CSID_DATA
+from .url import RtmpUrl
+
+PUB_HANDSHAKE: int = 0
+PUB_CONNECTING: int = 1
+PUB_CREATING: int = 2
+PUB_STARTING: int = 3
+PUB_PUBLISHING: int = 4
+PUB_CLOSED: int = 5
+PUB_FAILED: int = 6
+
+class PublishSession:
+    """`error` explains PUB_FAILED in the server's own words when it sent any, and `code`
+    holds the NetConnection / NetStream status code."""
+    core: Core
+    app: str
+    stream: str
+    tc_url: str
+    state: int
+    error: str
+    code: str
+    hs: list[u8]
+    stream_id: int
+
+    def __init__(self, url: RtmpUrl, seed: int) -> None:
+        self.core = Core(1048576)
+        self.app = url.app
+        self.stream = url.stream
+        self.tc_url = url.tc_url()
+        self.state = PUB_HANDSHAKE
+        self.error = url.err
+        self.code = ""
+        self.hs = []
+        self.stream_id = 0
+        if url.err != "":
+            self.state = PUB_FAILED
+        else:
+            self.core.out.append(u8(3))
+            self.core.out.extend(handshake_block(seed))
+
+    def done(self) -> bool:
+        return self.state == PUB_CLOSED or self.state == PUB_FAILED
+
+    def publishing(self) -> bool:
+        return self.state == PUB_PUBLISHING
+
+    def take_output(self) -> list[u8]:
+        return self.core.take_output()
+
+    def fail(self, why: str) -> None:
+        if not self.done():
+            self.state = PUB_FAILED
+            self.error = why
+
+    def feed(self, data: list[u8]) -> None:
+        if self.done() or len(data) == 0:
+            return
+        if self.state == PUB_HANDSHAKE:
+            self.hs.extend(data)
+            if len(self.hs) >= 1 and int(self.hs[0]) != 3:
+                self.fail("not an RTMP server (bad handshake version)")
+                return
+            need: int = 1 + 2 * HANDSHAKE_SIZE
+            if len(self.hs) < need:
+                return
+            self.core.out.extend(self.hs[1:1 + HANDSHAKE_SIZE])
+            rest: list[u8] = self.hs[need:len(self.hs)]
+            self.hs.clear()
+            self._connect()
+            self.core.account(len(rest))
+            self.core.reader.feed(rest)
+        else:
+            self.core.account(len(data))
+            self.core.reader.feed(data)
+        while not self.done() and self.core.reader.poll():
+            self._message()
+        if self.core.reader.err != "":
+            self.fail("protocol error: " + self.core.reader.err)
+
+    def _connect(self) -> None:
+        self.state = PUB_CONNECTING
+        self.core.set_out_chunk_size()
+        o: AmfValue = amf_object()
+        o.set_str("app", self.app)
+        o.set_str("type", "nonprivate")
+        o.set_str("flashVer", "FMLE/3.0 (compatible; tigr_rtmp)")
+        o.set_str("tcUrl", self.tc_url)
+        args: list[AmfValue] = [o]
+        self.core.command(0, "connect", 1, args)
+
+    def _named(self, command: str, transaction: int) -> None:
+        args: list[AmfValue] = [amf_null(), amf_string(self.stream)]
+        self.core.command(0, command, transaction, args)
+
+    def _message(self) -> None:
+        if self.core.control():
+            return
+        t: int = self.core.reader.msg.type_id
+        if t != MSG_COMMAND_AMF0 and t != MSG_COMMAND_AMF3:
+            return
+        start: int = 0
+        if t == MSG_COMMAND_AMF3:
+            start = 1
+        r: AmfReader = AmfReader(self.core.reader.msg.data, start)
+        name: AmfValue = r.read()
+        number: AmfValue = AmfValue(5)
+        if r.more():        # notifications such as onFCPublish may stop after the name
+            number = r.read()
+        if r.err != "" or not name.is_string():
+            self.fail("malformed command from the server")
+            return
+        transaction: int = 0
+        if number.num >= 0.0 and number.num < 1000.0:
+            transaction = int(number.num)
+        level: str = ""
+        code: str = ""
+        description: str = ""
+        result_number: float = 0.0
+        while r.more():
+            v: AmfValue = r.read()
+            if v.is_object() and v.get_str("code") != "":
+                level = v.get_str("level")
+                code = v.get_str("code")
+                description = v.get_str("description")
+            elif v.kind == 0:
+                result_number = v.num
+        if name.text == "_result":
+            if transaction == 1 and self.state == PUB_CONNECTING:
+                self.state = PUB_CREATING
+                self._named("releaseStream", 2)
+                self._named("FCPublish", 3)
+                none: list[AmfValue] = [amf_null()]
+                self.core.command(0, "createStream", 4, none)
+            elif transaction == 4 and self.state == PUB_CREATING:
+                if result_number < 1.0 or result_number > 2147483647.0:
+                    self.fail("server returned an invalid stream id")
+                    return
+                self.stream_id = int(result_number)
+                self.state = PUB_STARTING
+                args: list[AmfValue] = [amf_null(), amf_string(self.stream), amf_string("live")]
+                self.core.command(self.stream_id, "publish", 5, args)
+        elif name.text == "_error":
+            # releaseStream and FCPublish are optional; only the required steps are fatal
+            if transaction == 1 or transaction == 4 or transaction == 5:
+                self._reject(code, description, "request rejected")
+        elif name.text == "onStatus":
+            if level == "error":
+                self._reject(code, description, "publish rejected")
+            elif code == "NetStream.Publish.Start" and self.state == PUB_STARTING:
+                self.state = PUB_PUBLISHING
+        elif name.text == "close":
+            self.fail("server closed the RTMP session")
+
+    def _reject(self, code: str, description: str, fallback: str) -> None:
+        self.code = code
+        why: str = fallback
+        if code != "":
+            why = why + ": " + code
+        if description != "":
+            why = why + " - " + description
+        self.fail(why)
+
+    def send_video(self, timestamp_ms: int, body: list[u8]) -> bool:
+        """An FLV video body (tigr_flv avc_sequence_header / avc_frame); False unless publishing."""
+        if self.state != PUB_PUBLISHING or len(body) > 16777215:
+            return False
+        self.core.send(CSID_VIDEO, MSG_VIDEO, self.stream_id, timestamp_ms, body)
+        return True
+
+    def send_audio(self, timestamp_ms: int, body: list[u8]) -> bool:
+        if self.state != PUB_PUBLISHING or len(body) > 16777215:
+            return False
+        self.core.send(CSID_AUDIO, MSG_AUDIO, self.stream_id, timestamp_ms, body)
+        return True
+
+    def send_metadata(self, meta: AmfValue) -> bool:
+        """`@setDataFrame onMetaData` with an object or ECMA array."""
+        if self.state != PUB_PUBLISHING:
+            return False
+        body: list[u8] = []
+        amf_encode(body, amf_string("@setDataFrame"))
+        amf_encode(body, amf_string("onMetaData"))
+        amf_encode(body, meta)
+        self.core.send(CSID_DATA, MSG_DATA_AMF0, self.stream_id, 0, body)
+        return True
+
+    def close(self) -> None:
+        """Queue the unpublish commands (flush take_output() before closing the transport)."""
+        if self.done():
+            return
+        if self.state == PUB_PUBLISHING:
+            self._named("FCUnpublish", 6)
+            args: list[AmfValue] = [amf_null(), amf_number_of(self.stream_id)]
+            self.core.command(0, "deleteStream", 7, args)
+        self.state = PUB_CLOSED
+
+def amf_number_of(n: int) -> AmfValue:
+    v: AmfValue = AmfValue(0)
+    v.num = float(n)
+    return v

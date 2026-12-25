@@ -1,0 +1,137 @@
+# TlsPublisher against a TLS 1.3 server built from tigr_tls and IngestSession on loopback.
+# Run from a tigr_tls checkout that has its test certificates (tests\run_rtmps.ps1 does).
+from testkit import check, check_str, same, finish
+from tigr_net import Listener, Conn, listen, now_ms
+from tls import ClientConfig, ServerConfig, Connection, new_server, load_private_key_pem
+from x509 import parse_certificates_pem, parse_certificate
+from pem import decode_all
+from tigrfs_windows import read_file
+from tigr_rtmp import IngestSession, EV_VIDEO, EV_PUBLISH, EV_END
+from tigr_rtmp.link import Link
+from tigr_rtmp.rtmps import TlsPublisher
+
+NOW_MS: int = 1797033600000
+
+def seed(tag: int) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < 48:
+        out.append((tag * 37 + i * 11 + 3) & 255)
+        i += 1
+    return out
+
+def pattern(n: int) -> list[u8]:
+    out: list[u8] = []
+    i: int = 0
+    while i < n:
+        out.append(u8((i * 7) & 255))
+        i += 1
+    return out
+
+def server_config() -> ServerConfig:
+    cfg: ServerConfig = ServerConfig()
+    cfg.seed = seed(1)
+    cfg.now_ms = NOW_MS
+    ders: list[list[int]] = []
+    for block in decode_all(read_file("work/fixtures/server_p256.pem")):
+        ders.append(block.data[0:len(block.data)])
+    cfg.add_certificate(ders, load_private_key_pem(read_file("work/fixtures/server_p256.key")), parse_certificate(ders[0]))
+    return cfg
+
+def client_config(host: str, root: str) -> ClientConfig:
+    cfg: ClientConfig = ClientConfig(host)
+    cfg.seed = seed(2)
+    cfg.now_ms = NOW_MS
+    cfg.roots = parse_certificates_pem(read_file("work/fixtures/" + root))
+    return cfg
+
+class Server:
+    link: Link
+    tls: Connection
+    session: IngestSession
+    videos: int
+    good: bool
+    publishes: int
+    ends: int
+
+    def __init__(self, conn: Conn) -> None:
+        self.link = Link()
+        self.link.adopt(conn)
+        self.tls = new_server(server_config())
+        self.session = IngestSession(3)
+        self.videos = 0
+        self.good = True
+        self.publishes = 0
+        self.ends = 0
+
+    def step(self, want: list[u8]) -> None:
+        data: list[int] = []
+        for octet in self.link.read():
+            data.append(int(octet))
+        if len(data) > 0:
+            self.tls.feed(data)
+            plain: list[u8] = []
+            for value in self.tls.read():
+                plain.append(u8(value))
+            self.session.feed(plain)
+        if self.tls.is_handshake_complete() and not self.tls.has_failed():
+            answer: list[int] = []
+            for octet2 in self.session.take_output():
+                answer.append(int(octet2))
+            if len(answer) > 0:
+                self.tls.write(answer)
+        wire: list[u8] = []
+        for value2 in self.tls.take_output():
+            wire.append(u8(value2))
+        self.link.send(wire)
+        self.link.flush()
+        for e in self.session.take_events():
+            if e.kind == EV_PUBLISH:
+                self.publishes += 1
+            elif e.kind == EV_END:
+                self.ends += 1
+            elif e.kind == EV_VIDEO:
+                self.videos += 1
+                if not same(e.data, want):
+                    self.good = False
+        if self.link.eof:
+            self.link.close()
+
+def run(root: str, trusted: bool) -> None:
+    ln: Listener = listen("127.0.0.1:0", 4)
+    url: str = "rtmps://127.0.0.1:" + str(ln.addr().port) + "/live/key"
+    p: TlsPublisher = TlsPublisher(url, client_config("localhost", root))
+    t: int = now_ms()
+    conn: Conn = ln.try_accept()
+    while conn.err != 0 and now_ms() - t < 5000:
+        p.step(0)
+        conn = ln.try_accept()
+    s: Server = Server(conn)
+    frame: list[u8] = pattern(40000)
+    t = now_ms()
+    while not p.ready() and not p.done() and now_ms() - t < 20000:
+        p.step(1)
+        s.step(frame)
+    if not trusted:
+        check(p.failed() and "TLS" in p.error(), "untrusted certificate refused: " + p.error())
+    else:
+        check(p.ready(), "publishing over TLS: " + p.error())
+        i: int = 0
+        while i < 20:
+            check(p.send_video(i * 33, frame), "send over TLS")
+            p.step(0)
+            s.step(frame)
+            i += 1
+        p.begin_close()
+        t = now_ms()
+        while (not p.done() or not s.link.closed) and now_ms() - t < 20000:
+            p.step(1)
+            s.step(frame)
+        check(s.publishes == 1 and s.videos == 20 and s.good and s.ends == 1, "server got " + str(s.videos) + " frames")
+        check(p.done() and not p.failed(), "clean close " + p.error())
+    s.link.close()
+    ln.close()
+
+run("ca_p256.pem", True)
+run("other_ca_p256.pem", False)
+finish("test_rtmps")

@@ -1,0 +1,152 @@
+# Publisher and IngestServer over real loopback sockets in one thread.
+from testkit import check, check_eq, check_str, b, same, finish
+from tigr_net import Listener, Conn, listen, now_ms
+from tigr_rtmp import IngestEvent, EV_PUBLISH, EV_VIDEO, EV_END
+from tigr_rtmp.net import Publisher, IngestServer, IngestPeer
+
+def pattern(n: int, seed: int) -> list[u8]:
+    out: list[u8] = []
+    i: int = 0
+    while i < n:
+        out.append(u8((i * 7 + seed) & 255))
+        i += 1
+    return out
+
+class Got:
+    publishes: int
+    videos: int
+    bytes: int
+    ends: int
+    last: int
+    ordered: bool
+
+    def __init__(self) -> None:
+        self.publishes = 0
+        self.videos = 0
+        self.bytes = 0
+        self.ends = 0
+        self.last = -1
+        self.ordered = True
+
+def take(peer: IngestPeer, got: Got, wait_ms: int) -> None:
+    for e in peer.step(wait_ms):
+        if e.kind == EV_PUBLISH:
+            got.publishes += 1
+        elif e.kind == EV_VIDEO:
+            got.videos += 1
+            got.bytes += len(e.data)
+            if e.timestamp_ms <= got.last:
+                got.ordered = False
+            got.last = e.timestamp_ms
+        elif e.kind == EV_END:
+            got.ends += 1
+
+def accept(server: IngestServer, p: Publisher) -> IngestPeer:
+    t: int = now_ms()
+    while now_ms() - t < 5000:
+        p.step(0)
+        peer: IngestPeer = server.try_accept()
+        if peer.ok:
+            return peer
+    check(False, "no connection")
+    return server.try_accept()
+
+def publish_test() -> None:
+    server: IngestServer = IngestServer("127.0.0.1:0")
+    check_str(server.err, "", "listen")
+    p: Publisher = Publisher("rtmp://127.0.0.1:" + str(server.port) + "/live/key")
+    peer: IngestPeer = accept(server, p)
+    got: Got = Got()
+    t: int = now_ms()
+    while not p.ready() and not p.failed() and now_ms() - t < 5000:
+        p.step(1)
+        take(peer, got, 0)
+    check(p.ready(), "publishing: " + p.error())
+
+    # a reader that does not read: the queue fills, sends are refused, nothing blocks
+    frame: list[u8] = pattern(65536, 1)
+    p.max_pending = 1048576
+    accepted: int = 0
+    t = now_ms()
+    while accepted < 2000 and p.send_video(accepted * 33, frame):
+        accepted += 1
+    check(accepted > 10 and accepted < 2000, "backpressure after " + str(accepted) + " frames")
+    check(now_ms() - t < 5000, "send_video does not block")
+    check(p.pending_bytes() > 1048576, "pending_bytes reports the backlog")
+
+    t = now_ms()
+    while got.videos < accepted and now_ms() - t < 20000:
+        p.step(0)
+        take(peer, got, 1)
+    check(got.videos == accepted and got.bytes == accepted * 65536 and got.ordered, "all frames arrive in order")
+    p.begin_close()
+    t = now_ms()
+    while (not p.done() or not peer.done()) and now_ms() - t < 6000:
+        p.step(1)
+        take(peer, got, 1)
+    check(p.done() and peer.done() and not p.failed(), "both sides finished")
+    check(got.publishes == 1 and got.ends == 1 and peer.error() == "", "clean unpublish: " + peer.error())
+    server.close()
+
+def failure_tests() -> None:
+    probe: Listener = listen("127.0.0.1:0", 1)
+    port: int = probe.addr().port
+    probe.close()
+    p: Publisher = Publisher("rtmp://127.0.0.1:" + str(port) + "/live/key")
+    t: int = now_ms()
+    while not p.done() and now_ms() - t < 15000:
+        p.step(10)
+    check(p.failed() and "connect failed" in p.error(), "refused: " + p.error())
+
+    silent: Listener = listen("127.0.0.1:0", 1)
+    q: Publisher = Publisher("rtmp://127.0.0.1:" + str(silent.addr().port) + "/live/key", 400)
+    t = now_ms()
+    while not q.done() and now_ms() - t < 5000:
+        q.step(10)
+    check(q.failed() and "timed out" in q.error(), "silent server: " + q.error())
+    silent.close()
+
+    server: IngestServer = IngestServer("127.0.0.1:0")
+    r: Publisher = Publisher("rtmp://127.0.0.1:" + str(server.port) + "/live/key")
+    peer: IngestPeer = accept(server, r)
+    got: Got = Got()
+    t = now_ms()
+    while not r.ready() and now_ms() - t < 5000:
+        r.step(1)
+        take(peer, got, 0)
+    peer.close()
+    t = now_ms()
+    while not r.done() and now_ms() - t < 5000:
+        r.send_video(now_ms() - t, pattern(100, 0))
+        r.step(10)
+    check(r.failed(), "server vanished: " + r.error())
+    check(not r.send_video(0, pattern(1, 0)), "no media after failure")
+
+    # publisher that stops sending, and one that vanishes
+    for vanish in [False, True]:
+        s: Publisher = Publisher("rtmp://127.0.0.1:" + str(server.port) + "/live/key")
+        in_peer: IngestPeer = accept(server, s)
+        in_peer.stall_timeout_ms = 300
+        g: Got = Got()
+        t = now_ms()
+        while not s.ready() and now_ms() - t < 5000:
+            s.step(1)
+            take(in_peer, g, 0)
+        if vanish:
+            s.link.close()
+        t = now_ms()
+        while not in_peer.done() and now_ms() - t < 5000:
+            take(in_peer, g, 10)
+        check(in_peer.done() and g.ends == 1 and in_peer.error() != "", "ingest ends: " + in_peer.error())
+    server.close()
+
+    bad: Publisher = Publisher("rtmp://host-without-path")
+    bad.step(0)
+    check(bad.failed() and bad.done(), "bad url fails")
+    tlsless: Publisher = Publisher("rtmps://127.0.0.1/a/b")
+    tlsless.step(0)
+    check(tlsless.failed() and "TlsPublisher" in tlsless.error(), "rtmps needs the TLS publisher")
+
+publish_test()
+failure_tests()
+finish("test_net")
