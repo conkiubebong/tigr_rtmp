@@ -1,4 +1,4 @@
-# rtmp:// over tigr_net: a publishing client and an ingest server, single threaded and
+# rtmp:// over tigr_net: publishing and playing clients and an ingest server, single threaded and
 # non-blocking. Call step() from your loop; reconnecting is the caller's job.
 
 from tigr_net import Conn, Listener, listen, now_ms, sleep_ms, err_name
@@ -6,7 +6,9 @@ from tigr_flv import AmfValue
 from .link import Link
 from .url import RtmpUrl, parse_rtmp_url
 from .publish import PublishSession, PUB_FAILED
-from .ingest import IngestSession, IngestEvent, IN_PUBLISHING, IN_CLOSED
+from .media import MediaEvent
+from .play import PlaySession, PLAY_FAILED
+from .ingest import IngestSession, IN_PUBLISHING, IN_CLOSED
 
 class Publisher:
     """One publishing attempt. step() until ready(), then send_video / send_audio; when
@@ -165,6 +167,124 @@ class Publisher:
         while not self.finished:
             self.step(10)
 
+class Player:
+    """One pull of a remote stream. step() returns the events; when done(), failed() tells a
+    lost or refused stream (error()) from one the server ended. Reconnect with a new Player."""
+    link: Link
+    session: PlaySession
+    open_timeout_ms: int
+    stall_timeout_ms: int
+    started: int
+    closing: int
+    fin_sent: bool
+    finished: bool
+
+    def __init__(self, url: str, open_timeout_ms: int = 8000) -> None:
+        self.link = Link()
+        self.session = PlaySession(RtmpUrl(), 0)
+        self.open_timeout_ms = open_timeout_ms
+        self.stall_timeout_ms = 6000
+        self.started = now_ms()
+        self.closing = -1
+        self.fin_sent = False
+        self.finished = False
+        if url != "":
+            u: RtmpUrl = parse_rtmp_url(url)
+            self.begin(u, u.err == "" and not u.secure)
+            if u.err == "" and u.secure:
+                self.session.fail("rtmps:// needs tigr_rtmp.rtmps.TlsPlayer")
+
+    def begin(self, u: RtmpUrl, connect: bool) -> None:
+        self.session = PlaySession(u, now_ms())
+        if connect:
+            self.link.connect(u.host, u.port)
+
+    def ready(self) -> bool:
+        return self.session.playing() and not self.finished
+
+    def failed(self) -> bool:
+        return self.session.state == PLAY_FAILED
+
+    def done(self) -> bool:
+        return self.finished
+
+    def error(self) -> str:
+        return self.session.error
+
+    def status_code(self) -> str:
+        return self.session.code
+
+    def fd(self) -> int:
+        return self.link.fd()
+
+    def wants_write(self) -> bool:
+        return not self.finished and (not self.link.open or self.link.pending() > 0)
+
+    def _end(self) -> None:
+        self.link.close()
+        self.finished = True
+
+    def _pump(self) -> None:
+        if not self.link.connect_step():
+            if self.link.err != "" and self.link.conn.fd < 0:
+                self.session.fail(self.link.err)
+            return
+        self.session.feed(self.link.read())
+        self.link.send(self.session.take_output())
+        self.link.flush()
+
+    def step(self, wait_ms: int = 0) -> list[MediaEvent]:
+        """Do the I/O that is possible now, waiting at most wait_ms, and return new events."""
+        if self.finished:
+            return self.session.take_events()
+        if wait_ms > 0:
+            if self.link.conn.fd < 0:
+                sleep_ms(min(wait_ms, 5))
+            else:
+                self.link.wait(wait_ms)
+        self._pump()
+        self.check()
+        return self.session.take_events()
+
+    def check(self) -> None:
+        if self.finished:
+            return
+        now: int = now_ms()
+        if self.closing >= 0:
+            if self.link.eof or self.link.err != "" or now >= self.closing:
+                self._end()
+            elif self.link.pending() == 0 and not self.fin_sent:
+                self.link.finish_sending()
+                self.fin_sent = True
+                self.closing = min(self.closing, now + 1000)
+            return
+        if not self.session.done():
+            if self.link.err != "":
+                self.session.fail(self.link.err)
+            elif self.link.eof:
+                self.session.fail("connection closed by the server")
+            elif not self.session.playing() and now - self.started > self.open_timeout_ms:
+                self.session.fail("timed out opening the RTMP session")
+            elif self.session.playing() and now - self.link.last_read > self.stall_timeout_ms:
+                self.session.fail("stream stalled (timeout)")
+        if self.session.done():
+            self._end()
+
+    def begin_close(self, timeout_ms: int = 1000) -> None:
+        if self.finished or self.closing >= 0:
+            return
+        self.session.close()
+        if not self.link.open:
+            self._end()
+            return
+        self.link.send(self.session.take_output())
+        self.closing = now_ms() + timeout_ms
+
+    def close(self, timeout_ms: int = 1000) -> None:
+        self.begin_close(timeout_ms)
+        while not self.finished:
+            self.step(10)
+
 class IngestPeer:
     """One accepted publisher connection. `ok` is False for the "nobody there" result."""
     link: Link
@@ -192,7 +312,7 @@ class IngestPeer:
     def error(self) -> str:
         return self.session.error
 
-    def step(self, wait_ms: int = 0) -> list[IngestEvent]:
+    def step(self, wait_ms: int = 0) -> list[MediaEvent]:
         """Do the I/O that is possible now and return the new events. After done(), error()
         is "" for a publisher that unpublished and left."""
         if self.finished:

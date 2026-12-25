@@ -1,0 +1,81 @@
+# A scripted play server for the tests: handshake, connect, createStream, play.
+from tigr_flv import AmfValue, AmfReader, amf_null, amf_number, put_u16, put_u32
+from tigr_rtmp.core import Core, handshake_block, status_object, HANDSHAKE_SIZE
+
+class PlayServer:
+    core: Core
+    hs: list[u8]
+    phase: int
+    stream: str
+    refuse: bool
+    closed_by_client: bool
+
+    def __init__(self) -> None:
+        self.core = Core(1048576)
+        self.hs = []
+        self.phase = 0
+        self.stream = ""
+        self.refuse = False
+        self.closed_by_client = False
+
+    def take_output(self) -> list[u8]:
+        return self.core.take_output()
+
+    def playing(self) -> bool:
+        return self.stream != "" and not self.refuse
+
+    def feed(self, data: list[u8]) -> None:
+        if len(data) == 0:
+            return
+        if self.phase < 2:
+            self.hs.extend(data)
+            if self.phase == 0 and len(self.hs) >= 1 + HANDSHAKE_SIZE:
+                self.core.out.append(u8(3))
+                self.core.out.extend(handshake_block(4))
+                self.core.out.extend(self.hs[1:1 + HANDSHAKE_SIZE])
+                self.phase = 1
+            if len(self.hs) < 1 + 2 * HANDSHAKE_SIZE:
+                return
+            self.core.reader.feed(self.hs[1 + 2 * HANDSHAKE_SIZE:len(self.hs)])
+            self.phase = 2
+        else:
+            self.core.reader.feed(data)
+        while self.core.reader.poll():
+            if self.core.control() or self.core.reader.msg.type_id != 20:
+                continue
+            self._command()
+
+    def _command(self) -> None:
+        r: AmfReader = AmfReader(self.core.reader.msg.data, 0)
+        name: AmfValue = r.read()
+        number: AmfValue = r.read()
+        transaction: int = int(number.num)
+        r.read()
+        if name.text == "connect":
+            self.core.send_window_size()
+            self.core.set_out_chunk_size()
+            args: list[AmfValue] = [amf_null(), status_object("status", "NetConnection.Connect.Success", "ok")]
+            self.core.command(0, "_result", transaction, args)
+        elif name.text == "createStream":
+            made: list[AmfValue] = [amf_null(), amf_number(1.0)]
+            self.core.command(0, "_result", transaction, made)
+        elif name.text == "play":
+            self.stream = r.read().text
+            if self.refuse:
+                no: list[AmfValue] = [amf_null(), status_object("error", "NetStream.Play.StreamNotFound", "no such stream")]
+                self.core.command(1, "onStatus", 0, no)
+                return
+            self.core.send_stream_begin(1)
+            go: list[AmfValue] = [amf_null(), status_object("status", "NetStream.Play.Start", "go")]
+            self.core.command(1, "onStatus", 0, go)
+        elif name.text == "deleteStream":
+            self.closed_by_client = True
+
+    def media(self, type_id: int, timestamp: int, body: list[u8]) -> None:
+        self.core.send(6, type_id, 1, timestamp, body)
+
+    def stream_eof(self) -> None:
+        body: list[u8] = []
+        put_u16(body, 1)
+        put_u32(body, 1)
+        self.core.send(2, 4, 0, 0, body)

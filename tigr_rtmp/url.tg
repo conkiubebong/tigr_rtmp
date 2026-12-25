@@ -1,7 +1,8 @@
-# rtmp:// and rtmps:// URLs as used for publishing: rtmp://host[:port]/app[/more]/streamkey[?query]
+# rtmp:// and rtmps:// URLs: rtmp://host[:port]/app[/more]/stream[?query], or /name[?query]
 
 class RtmpUrl:
-    """`app` is every path segment but the last, `stream` the last one with the query.
+    """`app` is every path segment but the last, `stream` the last one with the query; a
+    single segment is the application and `stream` is "".
     `err` is "" for a usable URL."""
     secure: bool
     host: str
@@ -100,10 +101,13 @@ def parse_rtmp_url(url: str) -> RtmpUrl:
         if ord(path[j]) == 47:
             last = j
         j += 1
-    if last <= 0 or last + 1 >= query:
-        return _bad(u, "URL needs both an application and a stream name")
-    u.app = path[0:last]
-    u.stream = path[last + 1:len(path)]
+    if query == 0 or last == 0 or last + 1 == query:
+        return _bad(u, "URL needs an application or application/stream path")
+    if last < 0:        # rtmp://host/name: all of it is the application, as ffmpeg does
+        u.app = path
+    else:
+        u.app = path[0:last]
+        u.stream = path[last + 1:len(path)]
     return u
 
 def redact_rtmp_url(url: str) -> str:
@@ -114,4 +118,7 @@ def redact_rtmp_url(url: str) -> str:
         if cut < 0:
             return "***"
         return url[0:cut + 3] + "***"
+    query: int = u.app.find("?", 0)
+    if query >= 0:
+        u.app = u.app[0:query]
     return u.tc_url() + "/***"

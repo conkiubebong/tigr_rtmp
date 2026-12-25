@@ -1,0 +1,226 @@
+# Sans-IO play (pull) client. Send take_output(), feed() what arrives, drain take_events().
+
+from tigr_flv import AmfValue, AmfReader, amf_string, amf_null, amf_object, amf_number, put_u16, put_u32, get_u16, get_u32
+from .chunk import MSG_AUDIO, MSG_VIDEO, MSG_DATA_AMF0, MSG_DATA_AMF3, MSG_COMMAND_AMF0, MSG_COMMAND_AMF3, MSG_AGGREGATE, MSG_USER_CONTROL
+from .core import Core, handshake_block, HANDSHAKE_SIZE, CSID_CONTROL
+from .media import MediaEvent, MediaQueue, EV_VIDEO, EV_AUDIO, EV_END
+from .url import RtmpUrl
+
+PLAY_HANDSHAKE: int = 0
+PLAY_CONNECTING: int = 1
+PLAY_CREATING: int = 2
+PLAY_STARTING: int = 3
+PLAY_PLAYING: int = 4
+PLAY_CLOSED: int = 5
+PLAY_FAILED: int = 6
+
+class PlaySession:
+    """PLAY_CLOSED after EV_END (the server said the stream is over) or close();
+    PLAY_FAILED carries `error` (the server's words when it sent any) and `code`."""
+    core: Core
+    queue: MediaQueue
+    app: str
+    stream: str
+    tc_url: str
+    state: int
+    error: str
+    code: str
+    hs: list[u8]
+    stream_id: int
+    buffer_ms: int
+
+    def __init__(self, url: RtmpUrl, seed: int, max_message: int = 8388608) -> None:
+        self.core = Core(max_message)
+        self.queue = MediaQueue()
+        self.app = url.app
+        self.stream = url.stream
+        self.tc_url = url.tc_url()
+        self.state = PLAY_HANDSHAKE
+        self.error = url.err
+        self.code = ""
+        self.hs = []
+        self.stream_id = 0
+        self.buffer_ms = 3000
+        if url.err != "":
+            self.state = PLAY_FAILED
+        else:
+            self.core.out.append(u8(3))
+            self.core.out.extend(handshake_block(seed))
+
+    def done(self) -> bool:
+        return self.state == PLAY_CLOSED or self.state == PLAY_FAILED
+
+    def playing(self) -> bool:
+        return self.state == PLAY_PLAYING
+
+    def take_output(self) -> list[u8]:
+        return self.core.take_output()
+
+    def take_events(self) -> list[MediaEvent]:
+        return self.queue.take()
+
+    def fail(self, why: str) -> None:
+        if not self.done():
+            self.state = PLAY_FAILED
+            self.error = why
+
+    def feed(self, data: list[u8]) -> None:
+        if self.done() or len(data) == 0:
+            return
+        if self.state == PLAY_HANDSHAKE:
+            self.hs.extend(data)
+            if int(self.hs[0]) != 3:
+                self.fail("not an RTMP server (bad handshake version)")
+                return
+            need: int = 1 + 2 * HANDSHAKE_SIZE
+            if len(self.hs) < need:
+                return
+            self.core.out.extend(self.hs[1:1 + HANDSHAKE_SIZE])
+            rest: list[u8] = self.hs[need:len(self.hs)]
+            self.hs.clear()
+            self._connect()
+            self.core.account(len(rest))
+            self.core.reader.feed(rest)
+        else:
+            self.core.account(len(data))
+            self.core.reader.feed(data)
+        while not self.done() and self.core.reader.poll():
+            self._message()
+        if self.core.reader.err != "":
+            self.fail("protocol error: " + self.core.reader.err)
+
+    def _connect(self) -> None:
+        self.state = PLAY_CONNECTING
+        self.core.set_out_chunk_size()
+        o: AmfValue = amf_object()
+        o.set_str("app", self.app)
+        o.set_str("flashVer", "LNX 9,0,124,2")
+        o.set_str("tcUrl", self.tc_url)
+        o.set_bool("fpad", False)
+        o.set_num("capabilities", 15.0)
+        o.set_num("audioCodecs", 4071.0)
+        o.set_num("videoCodecs", 252.0)
+        o.set_num("videoFunction", 1.0)
+        args: list[AmfValue] = [o]
+        self.core.command(0, "connect", 1, args)
+
+    def _media(self, kind: int) -> None:
+        if self.state != PLAY_STARTING and self.state != PLAY_PLAYING:
+            return
+        self.state = PLAY_PLAYING      # some servers send media without Play.Start
+        self.queue.media(kind, self.core.reader.msg.timestamp, self.core.reader.msg.data)
+
+    def _finish(self) -> None:
+        if self.state == PLAY_STARTING or self.state == PLAY_PLAYING:
+            self.queue.events.append(MediaEvent(EV_END))
+            self.state = PLAY_CLOSED
+
+    def _message(self) -> None:
+        t: int = self.core.reader.msg.type_id
+        if t == MSG_USER_CONTROL and len(self.core.reader.msg.data) >= 6:
+            head: list[u8] = self.core.reader.msg.data[0:6]
+            if get_u16(head, 0) == 1 and get_u32(head, 2) == self.stream_id:      # Stream EOF
+                self._finish()
+                return
+        if self.core.control():
+            return
+        if t == MSG_VIDEO:
+            self._media(EV_VIDEO)
+        elif t == MSG_AUDIO:
+            self._media(EV_AUDIO)
+        elif t == MSG_AGGREGATE:
+            if self.state != PLAY_STARTING and self.state != PLAY_PLAYING:
+                return
+            self.state = PLAY_PLAYING
+            if not self.queue.aggregate(self.core.reader.msg.data, self.core.reader.msg.timestamp):
+                self.fail("truncated aggregate message")
+        elif t == MSG_DATA_AMF0 or t == MSG_DATA_AMF3:
+            start: int = 0
+            if t == MSG_DATA_AMF3:
+                start = 1
+            self.queue.metadata(self.core.reader.msg.data, start)
+        elif t == MSG_COMMAND_AMF0 or t == MSG_COMMAND_AMF3:
+            skip: int = 0
+            if t == MSG_COMMAND_AMF3:
+                skip = 1
+            self._command(skip)
+
+    def _play(self) -> None:
+        body: list[u8] = []
+        put_u16(body, 3)                # SetBufferLength
+        put_u32(body, self.stream_id)
+        put_u32(body, self.buffer_ms)
+        self.core.send(CSID_CONTROL, MSG_USER_CONTROL, 0, 0, body)
+        args: list[AmfValue] = [amf_null(), amf_string(self.stream)]
+        self.core.command(self.stream_id, "play", 0, args)
+
+    def _command(self, start: int) -> None:
+        r: AmfReader = AmfReader(self.core.reader.msg.data, start)
+        name: AmfValue = r.read()
+        number: AmfValue = AmfValue(5)
+        if r.more():
+            number = r.read()
+        if r.err != "" or not name.is_string():
+            self.fail("malformed command from the server")
+            return
+        transaction: int = 0
+        if number.num >= 0.0 and number.num < 1000.0:
+            transaction = int(number.num)
+        level: str = ""
+        code: str = ""
+        description: str = ""
+        result_number: float = 0.0
+        while r.more():
+            v: AmfValue = r.read()
+            if v.is_object() and v.get_str("code") != "":
+                level = v.get_str("level")
+                code = v.get_str("code")
+                description = v.get_str("description")
+            elif v.kind == 0:
+                result_number = v.num
+        if name.text == "_result":
+            if transaction == 1 and self.state == PLAY_CONNECTING:
+                self.state = PLAY_CREATING
+                self.core.send_window_size()
+                none: list[AmfValue] = [amf_null()]
+                self.core.command(0, "createStream", 2, none)
+                subscribe: list[AmfValue] = [amf_null(), amf_string(self.stream)]
+                self.core.command(0, "FCSubscribe", 3, subscribe)
+            elif transaction == 2 and self.state == PLAY_CREATING:
+                if result_number < 1.0 or result_number > 2147483647.0:
+                    self.fail("server returned an invalid stream id")
+                    return
+                self.stream_id = int(result_number)
+                self.state = PLAY_STARTING
+                self._play()
+        elif name.text == "_error":
+            # FCSubscribe is optional
+            if transaction != 3:
+                self._reject(code, description, "request rejected")
+        elif name.text == "onStatus":
+            if level == "error":
+                self._reject(code, description, "play rejected")
+            elif code == "NetStream.Play.Start" and self.state == PLAY_STARTING:
+                self.state = PLAY_PLAYING
+            elif code == "NetStream.Play.Stop" or code == "NetStream.Play.Complete" or code == "NetStream.Play.UnpublishNotify":
+                self._finish()
+        elif name.text == "close":
+            self.fail("server closed the RTMP session")
+
+    def _reject(self, code: str, description: str, fallback: str) -> None:
+        self.code = code
+        why: str = fallback
+        if code != "":
+            why = why + ": " + code
+        if description != "":
+            why = why + " - " + description
+        self.fail(why)
+
+    def close(self) -> None:
+        """Queue deleteStream (flush take_output() before closing the transport)."""
+        if self.done():
+            return
+        if self.state == PLAY_STARTING or self.state == PLAY_PLAYING:
+            args: list[AmfValue] = [amf_null(), amf_number(float(self.stream_id))]
+            self.core.command(0, "deleteStream", 4, args)
+        self.state = PLAY_CLOSED

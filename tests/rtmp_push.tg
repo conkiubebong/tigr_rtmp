@@ -1,4 +1,4 @@
-# Interop tool: publish an FLV file.  rtmp_push IN.flv URL [OFFSET_MS]
+# Interop tool: publish an FLV file.  rtmp_push IN.flv URL [OFFSET_MS [realtime]]
 import sys
 from tigrfs_windows import read_file
 from tigr_flv import FlvDemuxer, FlvTag, AmfReader, TAG_VIDEO, TAG_AUDIO, TAG_SCRIPT
@@ -25,9 +25,13 @@ def main() -> None:
             fail(p.error())
     video: int = 0
     audio: int = 0
+    paced: bool = len(sys.argv) > 4
+    begin: int = now_ms()
     while d.ready():
         t: FlvTag = d.next()
         sent: bool = True
+        while paced and now_ms() - begin < t.timestamp:
+            p.step(5)
         if t.kind == TAG_SCRIPT:
             r: AmfReader = AmfReader(t.data, 0)
             r.read()

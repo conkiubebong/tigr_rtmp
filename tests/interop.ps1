@@ -1,12 +1,15 @@
 # RTMP interop with ffmpeg on localhost, both directions:
 #   publish: tigr_rtmp Publisher -> `ffmpeg -listen 1`
 #   ingest:  ffmpeg publisher    -> tigr_rtmp IngestServer
+#   play:    `ffmpeg -listen 1`    -> tigr_rtmp Player
+#   MediaMTX (-MediaMtx PATH): ffmpeg -> MediaMTX -> Player, and Publisher -> MediaMTX -> Player
 # ffmpeg must decode identical frames from the source and from what arrived.
 # Sibling checkouts tigr_flv, tigr_net, tigr_fs and tigr_win32 are expected next to this repo.
 #   powershell -File tests\interop.ps1 -Ffmpeg PATH
 param(
     [string]$Ffmpeg = $(if ($env:FFMPEG) { $env:FFMPEG } else { 'ffmpeg' }),
-    [string]$Daomai = 'daomai'
+    [string]$Daomai = 'daomai',
+    [string]$MediaMtx = $env:MEDIAMTX
 )
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
@@ -15,7 +18,7 @@ $work = Join-Path $root 'work\interop'
 New-Item -ItemType Directory -Force $work | Out-Null
 $paths = @('--path', $root)
 foreach ($m in 'tigr_flv', 'tigr_net', 'tigr_fs', 'tigr_win32') { $paths += @('--path', (Join-Path $parent $m)) }
-foreach ($t in 'rtmp_push', 'rtmp_ingest') {
+foreach ($t in 'rtmp_push', 'rtmp_ingest', 'rtmp_pull') {
     & $Daomai build "$root\tests\$t.tg" @paths -o "$work\$t.exe"
     if ($LASTEXITCODE -ne 0) { exit 1 }
 }
@@ -79,5 +82,64 @@ foreach ($case in $cases) {
     Get-Content "$work\ingest.log" | ForEach-Object { Write-Host "     $_" }
     if (-not (Test-Same "ingest $name" $src $got)) { $fail++ }
 }
+# play direction against ffmpeg as the server
+foreach ($case in $cases) {
+    $name = $case.Name; $src = "$work\$name.flv"
+    $port++
+    $url = "rtmp://127.0.0.1:$port/live/streamkey"
+    $got = "$work\$name.played.flv"
+    Remove-Item $got -ErrorAction SilentlyContinue
+    $offset = ''; if ($case.Offset) { $offset = "-output_ts_offset $($case.Offset / 1000)" }
+    $srv = Start-Process $Ffmpeg -PassThru -WindowStyle Hidden -RedirectStandardError "$work\ffmpeg-play.log" -ArgumentList "$($log -join ' ') -re -i `"$src`" -c copy $offset -f flv -listen 1 $url"
+    Start-Sleep -Milliseconds 1000
+    $out = & "$work\rtmp_pull.exe" $url $got
+    Write-Host "     $out"
+    if (-not $srv.WaitForExit(10000)) { $srv | Stop-Process -Force }
+    if (-not (Test-Same "play $name" $src $got)) { $fail++ }
+}
+
+# through MediaMTX: the player joins a running stream, so what it gets is a suffix of the source
+if ($MediaMtx) {
+    $config = "$work\mediamtx.yml"
+    Set-Content $config -Encoding ascii @"
+rtsp: false
+hls: false
+webrtc: false
+srt: false
+moq: false
+rtmp: true
+rtmpAddress: 127.0.0.1:19390
+paths:
+  all_others:
+"@
+    $mtx = Start-Process $MediaMtx -PassThru -WindowStyle Hidden -WorkingDirectory $work -RedirectStandardOutput "$work\mediamtx.log" -ArgumentList "`"$config`""
+    try {
+        Start-Sleep -Milliseconds 1500
+        $src = "$work\live.flv"
+        & $Ffmpeg @log -f lavfi -i testsrc2=rate=30 -f lavfi -i sine=sample_rate=48000 -t 10 -s 320x240 -c:v libopenh264 -g 30 -b:v 600k -c:a aac -ac 2 $src
+        $all = @{}; foreach ($f in Get-Frames $src) { $all[$f] = $true }
+        foreach ($who in 'ffmpeg', 'tigr') {
+            $url = "rtmp://127.0.0.1:19390/live/$who"
+            if ($who -eq 'ffmpeg') { $pub = Start-Process $Ffmpeg -PassThru -WindowStyle Hidden -ArgumentList "$($log -join ' ') -re -i `"$src`" -c copy -f flv $url" }
+            else {
+                # "realtime" paces the tags by their timestamps
+                $pub = Start-Process "$work\rtmp_push.exe" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$work\push-mtx.log" -ArgumentList "`"$src`" $url 0 realtime"
+            }
+            Start-Sleep -Milliseconds 4500
+            $got = "$work\mtx-$who.flv"
+            Remove-Item $got -ErrorAction SilentlyContinue
+            $out = & "$work\rtmp_pull.exe" $url $got
+            Write-Host "     $out"
+            if (-not $pub.WaitForExit(15000)) { $pub | Stop-Process -Force }
+            $frames = @(Get-Frames $got)
+            $video = @($frames | Where-Object { $_ -like '0 *' })
+            $unknown = @($video | Where-Object { -not $all.ContainsKey($_) })
+            if ($video.Count -ge 60 -and $unknown.Count -eq 0) { Write-Host "OK   mediamtx, $who publisher ($($video.Count) video frames, all from the source)" }
+            else { Write-Host "FAIL mediamtx, $who publisher ($($video.Count) video frames, $($unknown.Count) unknown)"; $fail++ }
+        }
+        $out = & "$work\rtmp_pull.exe" rtmp://127.0.0.1:19390/live/nobody "$work\nobody.flv"
+        if ($LASTEXITCODE -ne 0) { Write-Host "OK   mediamtx, missing stream refused: $out" } else { Write-Host 'FAIL missing stream accepted'; $fail++ }
+    } finally { $mtx | Stop-Process -Force }
+} else { Write-Host 'SKIP MediaMTX cases (-MediaMtx not given)' }
 if ($fail -gt 0) { Write-Host "FAILED: $fail"; exit 1 }
 Write-Host 'ALL PASSED'

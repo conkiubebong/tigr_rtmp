@@ -8,7 +8,8 @@ from pem import decode_all
 from tigrfs_windows import read_file
 from tigr_rtmp import IngestSession, EV_VIDEO, EV_PUBLISH, EV_END
 from tigr_rtmp.link import Link
-from tigr_rtmp.rtmps import TlsPublisher
+from tigr_rtmp.rtmps import TlsPublisher, TlsPlayer
+from playserver import PlayServer
 
 NOW_MS: int = 1797033600000
 
@@ -132,6 +133,57 @@ def run(root: str, trusted: bool) -> None:
     s.link.close()
     ln.close()
 
+def play() -> None:
+    ln: Listener = listen("127.0.0.1:0", 4)
+    p: TlsPlayer = TlsPlayer("rtmps://127.0.0.1:" + str(ln.addr().port) + "/live/key", client_config("localhost", "ca_p256.pem"))
+    t: int = now_ms()
+    conn: Conn = ln.try_accept()
+    while conn.err != 0 and now_ms() - t < 5000:
+        p.step(0)
+        conn = ln.try_accept()
+    link: Link = Link()
+    link.adopt(conn)
+    tls: Connection = new_server(server_config())
+    s: PlayServer = PlayServer()
+    videos: int = 0
+    good: bool = True
+    sent: bool = False
+    want: list[u8] = pattern(40000)
+    t = now_ms()
+    while not p.done() and now_ms() - t < 20000:
+        data: list[int] = []
+        for octet in link.read():
+            data.append(int(octet))
+        if len(data) > 0:
+            tls.feed(data)
+            plain: list[u8] = []
+            for value in tls.read():
+                plain.append(u8(value))
+            s.feed(plain)
+        if tls.is_handshake_complete() and not tls.has_failed():
+            if s.playing() and not sent:
+                sent = True
+                s.media(9, 0, want)
+                s.stream_eof()
+            answer: list[int] = []
+            for octet2 in s.take_output():
+                answer.append(int(octet2))
+            if len(answer) > 0:
+                tls.write(answer)
+        wire: list[u8] = []
+        for value2 in tls.take_output():
+            wire.append(u8(value2))
+        link.send(wire)
+        link.flush()
+        for e in p.step(1):
+            if e.kind == EV_VIDEO:
+                videos += 1
+                good = good and same(e.data, want)
+    check(p.done() and not p.failed() and videos == 1 and good, "playing over TLS: " + p.error())
+    link.close()
+    ln.close()
+
+play()
 run("ca_p256.pem", True)
 run("other_ca_p256.pem", False)
 finish("test_rtmps")

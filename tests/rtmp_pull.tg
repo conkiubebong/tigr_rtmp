@@ -1,0 +1,51 @@
+# Interop tool: play a URL and write what arrives to an FLV file.
+#   rtmp_pull URL OUT.flv [MAX_MS]
+# Succeeds when the stream ends (stop status, Stream EOF or the server closing after media).
+import sys
+from tigrfs_windows import write_file
+from tigr_flv import flv_header, flv_tag, on_metadata, TAG_VIDEO, TAG_AUDIO, TAG_SCRIPT
+from tigr_net import now_ms
+from tigr_rtmp import EV_VIDEO, EV_AUDIO, EV_METADATA, EV_END
+from tigr_rtmp.net import Player
+
+def main() -> None:
+    p: Player = Player(sys.argv[1])
+    limit: int = 20000
+    if len(sys.argv) > 3:
+        limit = int(sys.argv[3])
+    out: list[u8] = flv_header(True, True)
+    video: int = 0
+    audio: int = 0
+    ended: bool = False
+    started: int = now_ms()
+    while True:
+        finished: bool = p.done()
+        for e in p.step(10):
+            if e.kind == EV_METADATA:
+                out.extend(flv_tag(TAG_SCRIPT, 0, on_metadata(e.meta)))
+            elif e.kind == EV_VIDEO:
+                out.extend(flv_tag(TAG_VIDEO, e.timestamp_ms, e.data))
+                video += 1
+            elif e.kind == EV_AUDIO:
+                out.extend(flv_tag(TAG_AUDIO, e.timestamp_ms, e.data))
+                audio += 1
+            elif e.kind == EV_END:
+                ended = True
+        if finished:
+            break
+        if now_ms() - started > limit:
+            p.close()
+    plain: list[int] = []
+    for octet in out:
+        plain.append(int(octet))
+    write_file(sys.argv[2], plain)
+    how: str = "closed by us"
+    if ended:
+        how = "end of stream"
+    elif p.failed():
+        how = p.error()
+    print("received video " + str(video) + " audio " + str(audio) + " (" + how + ")")
+    if video == 0:
+        sys.exit(1)
+
+main()

@@ -1,6 +1,6 @@
 from testkit import check, check_eq, check_str, b, same, finish
 from tigr_flv import AmfValue, amf_ecma_array, amf_string, amf_number, amf_null, amf_encode, flv_tag
-from tigr_rtmp import ChunkReader, write_message, parse_rtmp_url, redact_rtmp_url, PublishSession, IngestSession, IngestEvent
+from tigr_rtmp import ChunkReader, write_message, parse_rtmp_url, redact_rtmp_url, PublishSession, IngestSession, MediaEvent
 from tigr_rtmp import EV_PUBLISH, EV_VIDEO, EV_AUDIO, EV_METADATA, EV_END, PUB_PUBLISHING, PUB_FAILED, PUB_CLOSED, IN_FAILED, IN_PUBLISHING, IN_CONNECTED
 
 def pattern(n: int, seed: int) -> list[u8]:
@@ -18,9 +18,12 @@ def url_tests() -> None:
     check_str(u.app, "live2", "app")
     check_str(u.stream, "abcd-efgh?x=1/2", "stream keeps query")
     check_str(u.tc_url(), "rtmp://a.example.com/live2", "tcUrl")
+    one = parse_rtmp_url("rtmp://h/cam?user=a/b")
+    check(one.err == "" and one.app == "cam?user=a/b" and one.stream == "", "single segment path")
+    check_str(redact_rtmp_url("rtmp://h/cam?pass=x"), "rtmp://h/cam/***", "single segment redaction")
     s = parse_rtmp_url("rtmps://[::1]:8443/app/inst/key")
     check(s.err == "" and s.secure and s.port == 8443 and s.host == "::1" and s.app == "app/inst" and s.stream == "key", "rtmps ipv6 " + s.err)
-    bad: list[str] = ["http://x/a/b", "rtmp://host", "rtmp://host/app", "rtmp://host/app/", "rtmp://:1/a/b", "rtmp://h:0/a/b", "rtmp://h:99999/a/b", "rtmp://h:1x/a/b", "rtmp://u:p@h/a/b", "rtmp://h /a/b", "rtmp://[::1/a/b"]
+    bad: list[str] = ["http://x/a/b", "rtmp://host", "rtmp://host/", "rtmp://host/app/", "rtmp://host/?q=1", "rtmp://:1/a/b", "rtmp://h:0/a/b", "rtmp://h:99999/a/b", "rtmp://h:1x/a/b", "rtmp://u:p@h/a/b", "rtmp://h /a/b", "rtmp://[::1/a/b"]
     for t in bad:
         check(parse_rtmp_url(t).err != "", "rejects " + t)
     check_str(redact_rtmp_url("rtmp://h/live/SECRET?token=1"), "rtmp://h/live/***", "redaction")
@@ -114,7 +117,7 @@ def chunk_tests() -> None:
         k += 1
 
 # ---- sessions wired to each other
-def pump(c: PublishSession, s: IngestSession, step: int, events: list[IngestEvent]) -> None:
+def pump(c: PublishSession, s: IngestSession, step: int, events: list[MediaEvent]) -> None:
     round: int = 0
     while round < 20:
         a: list[u8] = c.take_output()
@@ -128,7 +131,7 @@ def pump(c: PublishSession, s: IngestSession, step: int, events: list[IngestEven
             c.feed(z[pos:min(pos + step, len(z))])
             pos += step
         for e in s.take_events():
-            copy: IngestEvent = IngestEvent(e.kind)
+            copy: MediaEvent = MediaEvent(e.kind)
             copy.timestamp_ms = e.timestamp_ms
             copy.data = e.data[0:len(e.data)]
             copy.app = e.app
@@ -144,7 +147,7 @@ def session_tests() -> None:
     for step in [1, 7, 4096]:
         c: PublishSession = PublishSession(parse_rtmp_url("rtmp://h/live/key?t=1"), 5)
         s: IngestSession = IngestSession(9)
-        ev: list[IngestEvent] = []
+        ev: list[MediaEvent] = []
         check(not c.send_video(0, b([1])), "no media before publishing")
         pump(c, s, step, ev)
         check(c.state == PUB_PUBLISHING and s.state == IN_PUBLISHING, "publishing, step " + str(step) + " " + c.error + s.error)
@@ -169,7 +172,7 @@ def session_tests() -> None:
     c2: PublishSession = PublishSession(parse_rtmp_url("rtmp://h/live/key"), 5)
     s2: IngestSession = IngestSession(9)
     s2.auto_accept = False
-    ev2: list[IngestEvent] = []
+    ev2: list[MediaEvent] = []
     pump(c2, s2, 4096, ev2)
     check(len(ev2) == 1 and not c2.publishing(), "waits for the decision")
     s2.reject("bad stream key: forbidden")
@@ -180,7 +183,7 @@ def session_tests() -> None:
     # a bare notification (ffmpeg sends onFCPublish with no transaction id) is ignored
     c6: PublishSession = PublishSession(parse_rtmp_url("rtmp://h/live/key"), 5)
     s6: IngestSession = IngestSession(9)
-    ev6: list[IngestEvent] = []
+    ev6: list[MediaEvent] = []
     pump(c6, s6, 4096, ev6)
     note: list[u8] = []
     amf_encode(note, amf_string("onFCPublish"))
@@ -192,7 +195,7 @@ def session_tests() -> None:
     # aggregate message
     c3: PublishSession = PublishSession(parse_rtmp_url("rtmp://h/live/key"), 5)
     s3: IngestSession = IngestSession(9)
-    ev3: list[IngestEvent] = []
+    ev3: list[MediaEvent] = []
     pump(c3, s3, 4096, ev3)
     agg: list[u8] = flv_tag(9, 500, b([23, 1, 0, 0, 0]))
     agg.extend(flv_tag(8, 523, b([175, 1, 2])))
@@ -201,7 +204,7 @@ def session_tests() -> None:
     ev3.clear()
     s3.feed(wire)
     for e in s3.take_events():
-        ev3.append(IngestEvent(e.kind))
+        ev3.append(MediaEvent(e.kind))
         ev3[len(ev3) - 1].timestamp_ms = e.timestamp_ms
     check(len(ev3) == 2 and ev3[0].timestamp_ms == 1000 and ev3[1].timestamp_ms == 1023, "aggregate")
 

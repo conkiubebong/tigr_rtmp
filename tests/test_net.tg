@@ -1,7 +1,7 @@
 # Publisher and IngestServer over real loopback sockets in one thread.
 from testkit import check, check_eq, check_str, b, same, finish
 from tigr_net import Listener, Conn, listen, now_ms
-from tigr_rtmp import IngestEvent, EV_PUBLISH, EV_VIDEO, EV_END
+from tigr_rtmp import MediaEvent, EV_PUBLISH, EV_VIDEO, EV_END
 from tigr_rtmp.net import Publisher, IngestServer, IngestPeer
 
 def pattern(n: int, seed: int) -> list[u8]:

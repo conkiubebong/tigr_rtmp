@@ -1,0 +1,105 @@
+# Received media, shared by the ingest server and the play client: audio, video, metadata
+# and aggregate messages become events with an unwrapped clock.
+
+from tigr_flv import AmfValue, AmfReader, get_u24
+from .chunk import MSG_AUDIO, MSG_VIDEO
+
+EV_PUBLISH: int = 1
+EV_VIDEO: int = 2
+EV_AUDIO: int = 3
+EV_METADATA: int = 4
+EV_END: int = 5
+
+class MediaEvent:
+    """EV_VIDEO / EV_AUDIO: `data` is an FLV body and `timestamp_ms` the sender's clock
+    with 32-bit wrap-around removed. EV_METADATA: `meta`. EV_END: the stream ended.
+    EV_PUBLISH (ingest only): `app` / `stream`."""
+    kind: int
+    timestamp_ms: int
+    data: list[u8]
+    app: str
+    stream: str
+    meta: AmfValue
+
+    def __init__(self, kind: int) -> None:
+        self.kind = kind
+        self.timestamp_ms = 0
+        self.data = []
+        self.app = ""
+        self.stream = ""
+        self.meta = AmfValue(5)
+
+class MediaQueue:
+    events: list[MediaEvent]
+    raw_time: int
+    time: int
+    timed: bool
+
+    def __init__(self) -> None:
+        self.events = []
+        self.raw_time = 0
+        self.time = 0
+        self.timed = False
+
+    def take(self) -> list[MediaEvent]:
+        back: list[MediaEvent] = []
+        while len(self.events) > 0:
+            back.append(self.events.pop())
+        out: list[MediaEvent] = []
+        while len(back) > 0:
+            out.append(back.pop())
+        return out
+
+    def _unwrap(self, raw: int) -> int:
+        if not self.timed:
+            self.timed = True
+            self.time = raw
+        else:
+            step: int = (raw - self.raw_time) & 4294967295
+            if step >= 2147483648:
+                step -= 4294967296
+            self.time += step
+        self.raw_time = raw
+        return self.time
+
+    def media(self, kind: int, raw_time: int, data: list[u8]) -> None:
+        e: MediaEvent = MediaEvent(kind)
+        e.timestamp_ms = self._unwrap(raw_time)
+        e.data = data[0:len(data)]
+        self.events.append(e)
+
+    def aggregate(self, d: list[u8], base: int) -> bool:
+        """Sub-messages laid out like FLV tags; their times are relative to the first one.
+        False when the message is truncated."""
+        first: int = -1
+        pos: int = 0
+        while pos + 11 <= len(d):
+            kind: int = int(d[pos])
+            size: int = get_u24(d, pos + 1)
+            ts: int = get_u24(d, pos + 4) | (int(d[pos + 7]) << 24)
+            if size > len(d) - pos - 11:
+                return False
+            if first < 0:
+                first = ts
+            when: int = (base + ts - first) & 4294967295
+            if kind == MSG_VIDEO:
+                self.media(EV_VIDEO, when, d[pos + 11:pos + 11 + size])
+            elif kind == MSG_AUDIO:
+                self.media(EV_AUDIO, when, d[pos + 11:pos + 11 + size])
+            pos += 15 + size
+        return True
+
+    def metadata(self, payload: list[u8], start: int) -> None:
+        """A data message; anything but a well formed onMetaData is ignored."""
+        r: AmfReader = AmfReader(payload, start)
+        name: AmfValue = r.read()
+        if name.text == "@setDataFrame":
+            name = r.read()
+        if name.text != "onMetaData" or not r.more():
+            return
+        meta: AmfValue = r.read()
+        if r.err != "" or not meta.is_object():
+            return
+        e: MediaEvent = MediaEvent(EV_METADATA)
+        e.meta = meta
+        self.events.append(e)

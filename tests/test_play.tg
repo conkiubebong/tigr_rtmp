@@ -1,0 +1,182 @@
+# PlaySession and Player against the scripted play server.
+from testkit import check, check_eq, check_str, b, same, finish
+from playserver import PlayServer
+from tigr_flv import flv_tag, amf_string, amf_ecma_array, amf_encode, AmfValue
+from tigr_net import Listener, Conn, listen, now_ms
+from tigr_rtmp import PlaySession, MediaEvent, parse_rtmp_url, EV_VIDEO, EV_AUDIO, EV_METADATA, EV_END, PLAY_PLAYING, PLAY_CLOSED, PLAY_FAILED
+from tigr_rtmp.link import Link
+from tigr_rtmp.net import Player
+
+def pattern(n: int) -> list[u8]:
+    out: list[u8] = []
+    i: int = 0
+    while i < n:
+        out.append(u8((i * 7) & 255))
+        i += 1
+    return out
+
+class Seen:
+    kinds: list[int]
+    times: list[int]
+    video: list[u8]
+
+    def __init__(self) -> None:
+        self.kinds = []
+        self.times = []
+        self.video = []
+
+    def take(self, events: list[MediaEvent]) -> None:
+        for e in events:
+            self.kinds.append(e.kind)
+            self.times.append(e.timestamp_ms)
+            if e.kind == EV_VIDEO and len(self.video) == 0:
+                self.video = e.data[0:len(e.data)]
+
+def pump(c: PlaySession, s: PlayServer, step: int, seen: Seen) -> None:
+    round: int = 0
+    while round < 20:
+        a: list[u8] = c.take_output()
+        pos: int = 0
+        while pos < len(a):
+            s.feed(a[pos:min(pos + step, len(a))])
+            pos += step
+        z: list[u8] = s.take_output()
+        pos = 0
+        while pos < len(z):
+            c.feed(z[pos:min(pos + step, len(z))])
+            pos += step
+        seen.take(c.take_events())
+        if len(a) == 0 and len(z) == 0:
+            return
+        round += 1
+
+def send_media(s: PlayServer) -> None:
+    body: list[u8] = []
+    amf_encode(body, amf_string("onMetaData"))
+    meta: AmfValue = amf_ecma_array()
+    meta.set_num("width", 64.0)
+    amf_encode(body, meta)
+    s.media(18, 0, body)
+    s.media(9, 4294967290, pattern(20000))
+    s.media(8, 4, b([175, 1, 2]))
+    agg: list[u8] = flv_tag(9, 500, b([23, 1, 0, 0, 0]))
+    agg.extend(flv_tag(8, 523, b([175, 1, 2])))
+    s.media(22, 30, agg)
+
+def session_tests() -> None:
+    for step in [1, 5, 4096]:
+        c: PlaySession = PlaySession(parse_rtmp_url("rtmp://h/live/key?a=1"), 5)
+        s: PlayServer = PlayServer()
+        seen: Seen = Seen()
+        pump(c, s, step, seen)
+        check(c.state == PLAY_PLAYING and s.stream == "key?a=1", "playing, step " + str(step) + " " + c.error)
+        send_media(s)
+        s.stream_eof()
+        pump(c, s, step, seen)
+        check(seen.kinds == [EV_METADATA, EV_VIDEO, EV_AUDIO, EV_VIDEO, EV_AUDIO, EV_END], "events")
+        if len(seen.times) == 6:
+            check(seen.times[2] - seen.times[1] == 10 and seen.times[4] - seen.times[3] == 23, "unwrapped and aggregate times")
+        check(same(seen.video, pattern(20000)), "video bytes")
+        check(c.state == PLAY_CLOSED, "stream EOF ends the session")
+
+    c2: PlaySession = PlaySession(parse_rtmp_url("rtmp://h/live/nothing"), 5)
+    s2: PlayServer = PlayServer()
+    s2.refuse = True
+    seen2: Seen = Seen()
+    pump(c2, s2, 4096, seen2)
+    check(c2.state == PLAY_FAILED and c2.code == "NetStream.Play.StreamNotFound" and "no such stream" in c2.error, "refused: " + c2.error)
+
+    c3: PlaySession = PlaySession(parse_rtmp_url("rtmp://h/single"), 5)
+    s3: PlayServer = PlayServer()
+    seen3: Seen = Seen()
+    pump(c3, s3, 4096, seen3)
+    s3.media(22, 0, b([9, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 1]))
+    pump(c3, s3, 4096, seen3)
+    check(c3.state == PLAY_FAILED and "aggregate" in c3.error, "truncated aggregate")
+
+    c4: PlaySession = PlaySession(parse_rtmp_url("rtmp://h/live/key"), 5)
+    c4.feed(b([72]))
+    check(c4.state == PLAY_FAILED, "bad server version")
+
+    # corruption of the server's side of a conversation never traps
+    c5: PlaySession = PlaySession(parse_rtmp_url("rtmp://h/live/key"), 5)
+    s5: PlayServer = PlayServer()
+    all: list[u8] = []
+    round: int = 0
+    while round < 8:
+        s5.feed(c5.take_output())
+        if round == 6:
+            send_media(s5)
+        z: list[u8] = s5.take_output()
+        all.extend(z)
+        c5.feed(z)
+        round += 1
+    seed: int = 11
+    n: int = 0
+    while n < 3000:
+        data: list[u8] = all[0:len(all)]
+        k: int = 0
+        while k < 1 + n % 5:
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            at: int = 3073 + (seed >> 7) % (len(data) - 3073)
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            data[at] = u8((seed >> 9) & 255)
+            k += 1
+        cx: PlaySession = PlaySession(parse_rtmp_url("rtmp://h/live/key"), 5)
+        cx.feed(data)
+        cx.take_events()
+        cx.take_output()
+        n += 1
+    check(True, "fuzz survived")
+
+def net_case(mode: str) -> None:
+    ln: Listener = listen("127.0.0.1:0", 4)
+    p: Player = Player("rtmp://127.0.0.1:" + str(ln.addr().port) + "/live/key", 3000)
+    t: int = now_ms()
+    conn: Conn = ln.try_accept()
+    while conn.err != 0 and now_ms() - t < 5000:
+        p.step(0)
+        conn = ln.try_accept()
+    link: Link = Link()
+    link.adopt(conn)
+    s: PlayServer = PlayServer()
+    seen: Seen = Seen()
+    sent: bool = False
+    t = now_ms()
+    p.stall_timeout_ms = 300
+    while not p.done() and now_ms() - t < 5000:
+        s.feed(link.read())
+        if s.playing() and not sent:
+            sent = True
+            send_media(s)
+            if mode == "eof":
+                s.stream_eof()
+        link.send(s.take_output())
+        link.flush()
+        seen.take(p.step(1))
+        if mode == "drop" and sent and link.pending() == 0:
+            link.close()
+        if mode == "close" and len(seen.kinds) == 5:
+            p.begin_close()
+        if link.eof:
+            link.close()
+    check(p.done(), mode + " finished")
+    check(len(seen.kinds) >= 5 and same(seen.video, pattern(20000)), mode + " media " + str(len(seen.kinds)))
+    if mode == "eof":
+        check(not p.failed() and len(seen.kinds) == 6 and seen.kinds[5] == EV_END, "server ended the stream " + p.error())
+    elif mode == "stall":
+        check(p.failed() and "stalled" in p.error(), "stall: " + p.error())
+    elif mode == "drop":
+        check(p.failed() and ("closed" in p.error() or "receive" in p.error()), "drop: " + p.error())
+    else:
+        check(not p.failed(), "close: " + p.error())
+    link.close()
+    ln.close()
+
+session_tests()
+for mode in ["eof", "stall", "drop", "close"]:
+    net_case(mode)
+rtmps: Player = Player("rtmps://127.0.0.1/a/b")
+rtmps.step(0)
+check(rtmps.failed() and "TlsPlayer" in rtmps.error(), "rtmps needs the TLS player")
+finish("test_play")

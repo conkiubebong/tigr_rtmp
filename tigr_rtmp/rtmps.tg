@@ -1,10 +1,12 @@
-# rtmps:// publishing: RTMP through a tigr_tls (TLS 1.3 only) client over tigr_net.
+# rtmps:// publishing and playing: RTMP through a tigr_tls (TLS 1.3 only) client over tigr_net.
 # Only programs that import this module need tigr_tls and its dependencies.
 
 from tls import ClientConfig, Connection, TlsError, new_client
 from tigr_net import now_ms, sleep_ms
 from tigr_flv import AmfValue
-from .net import Publisher
+from .net import Publisher, Player
+from .link import Link
+from .media import MediaEvent
 from .url import RtmpUrl, parse_rtmp_url
 
 def _to_ints(data: list[u8]) -> list[int]:
@@ -19,13 +21,50 @@ def _to_bytes(data: list[int]) -> list[u8]:
         out.append(u8(value))
     return out
 
+class TlsPipe:
+    """A tigr_tls client between a Link and a session."""
+    tls: Connection
+    err: str
+
+    def __init__(self, config: ClientConfig) -> None:
+        self.tls = new_client(config)
+        self.err = ""
+
+    def receive(self, link: Link) -> list[u8]:
+        """Read the socket and return the plaintext."""
+        out: list[u8] = []
+        data: list[u8] = link.read()
+        if len(data) > 0:
+            self.tls.feed(_to_ints(data))
+            plain: list[int] = self.tls.read()
+            out = _to_bytes(plain)
+        if self.tls.has_failed():
+            self.err = "TLS: " + self.tls.error_message()
+        return out
+
+    def ready(self) -> bool:
+        return self.tls.is_handshake_complete() and not self.tls.has_failed()
+
+    def send(self, link: Link, plain: list[u8]) -> None:
+        """Encrypt plain (only after ready()) and hand every TLS record to the socket."""
+        if len(plain) > 0:
+            try:
+                self.tls.write(_to_ints(plain))
+            except TlsError as e:
+                self.err = "TLS: " + e.msg
+        link.send(_to_bytes(self.tls.take_output()))
+        link.flush()
+
+    def shutdown(self, link: Link) -> None:
+        self.tls.close()
+        link.send(_to_bytes(self.tls.take_output()))
+
 class TlsPublisher:
     """Publisher for rtmps:// with the same methods. The caller fills the ClientConfig:
     server name (the URL host), 48 bytes of secure random `seed`, `now_ms` (Unix time) and
     optionally `roots`."""
     pub: Publisher
-    tls: Connection
-    tls_queued: bool
+    pipe: TlsPipe
 
     def __init__(self, url: str, config: ClientConfig, open_timeout_ms: int = 8000) -> None:
         u: RtmpUrl = parse_rtmp_url(url)
@@ -33,9 +72,7 @@ class TlsPublisher:
         self.pub.begin(u, u.err == "" and u.secure)
         if u.err == "" and not u.secure:
             self.pub.session.fail("TlsPublisher needs an rtmps:// URL")
-        self.tls = new_client(config)
-        self.tls_queued = False
-
+        self.pipe = TlsPipe(config)
     def ready(self) -> bool:
         return self.pub.ready()
 
@@ -61,32 +98,20 @@ class TlsPublisher:
         return self.pub.wants_write()
 
     def _records(self) -> None:
-        """Encrypt what the session queued and hand every TLS record to the socket."""
-        if self.tls.is_handshake_complete() and not self.tls.has_failed():
-            plain: list[u8] = self.pub.session.take_output()
-            if len(plain) > 0:
-                try:
-                    self.tls.write(_to_ints(plain))
-                except TlsError as e:
-                    self.pub.session.fail("TLS: " + e.msg)
-        self.pub.link.send(_to_bytes(self.tls.take_output()))
-        self.pub.link.flush()
+        plain: list[u8] = []
+        if self.pipe.ready():
+            plain = self.pub.session.take_output()
+        self.pipe.send(self.pub.link, plain)
+        if self.pipe.err != "":
+            self.pub.session.fail(self.pipe.err)
 
     def _pump(self) -> None:
         if not self.pub.link.connect_step():
             if self.pub.link.err != "" and self.pub.link.conn.fd < 0:
                 self.pub.session.fail(self.pub.link.err)
             return
-        data: list[u8] = self.pub.link.read()
-        if len(data) > 0:
-            self.tls.feed(_to_ints(data))
-            plain: list[int] = self.tls.read()
-            if len(plain) > 0:
-                self.pub.session.feed(_to_bytes(plain))
+        self.pub.session.feed(self.pipe.receive(self.pub.link))
         self._records()
-        if self.tls.has_failed():
-            self.pub.session.fail("TLS: " + self.tls.error_message())
-
     def step(self, wait_ms: int = 0) -> None:
         if self.pub.finished:
             return
@@ -124,11 +149,84 @@ class TlsPublisher:
             return
         self.pub.session.close()
         self._records()
-        self.tls.close()
-        self.pub.link.send(_to_bytes(self.tls.take_output()))
+        self.pipe.shutdown(self.pub.link)
         self.pub.closing = now_ms() + timeout_ms
 
     def close(self, timeout_ms: int = 4000) -> None:
         self.begin_close(timeout_ms)
         while not self.pub.finished:
+            self.step(10)
+
+class TlsPlayer:
+    """Player for rtmps://; ClientConfig as for TlsPublisher."""
+    player: Player
+    pipe: TlsPipe
+
+    def __init__(self, url: str, config: ClientConfig, open_timeout_ms: int = 8000) -> None:
+        u: RtmpUrl = parse_rtmp_url(url)
+        self.player = Player("", open_timeout_ms)
+        self.player.begin(u, u.err == "" and u.secure)
+        if u.err == "" and not u.secure:
+            self.player.session.fail("TlsPlayer needs an rtmps:// URL")
+        self.pipe = TlsPipe(config)
+
+    def ready(self) -> bool:
+        return self.player.ready()
+
+    def failed(self) -> bool:
+        return self.player.failed()
+
+    def done(self) -> bool:
+        return self.player.done()
+
+    def error(self) -> str:
+        return self.player.error()
+
+    def status_code(self) -> str:
+        return self.player.status_code()
+
+    def fd(self) -> int:
+        return self.player.fd()
+
+    def wants_write(self) -> bool:
+        return self.player.wants_write()
+
+    def _records(self) -> None:
+        plain: list[u8] = []
+        if self.pipe.ready():
+            plain = self.player.session.take_output()
+        self.pipe.send(self.player.link, plain)
+        if self.pipe.err != "":
+            self.player.session.fail(self.pipe.err)
+
+    def step(self, wait_ms: int = 0) -> list[MediaEvent]:
+        if self.player.finished:
+            return self.player.session.take_events()
+        if wait_ms > 0:
+            if self.player.link.conn.fd < 0:
+                sleep_ms(min(wait_ms, 5))
+            else:
+                self.player.link.wait(wait_ms)
+        if self.player.link.connect_step():
+            self.player.session.feed(self.pipe.receive(self.player.link))
+            self._records()
+        elif self.player.link.err != "" and self.player.link.conn.fd < 0:
+            self.player.session.fail(self.player.link.err)
+        self.player.check()
+        return self.player.session.take_events()
+
+    def begin_close(self, timeout_ms: int = 1000) -> None:
+        if self.player.finished or self.player.closing >= 0:
+            return
+        if not self.player.link.open:
+            self.player.begin_close(timeout_ms)
+            return
+        self.player.session.close()
+        self._records()
+        self.pipe.shutdown(self.player.link)
+        self.player.closing = now_ms() + timeout_ms
+
+    def close(self, timeout_ms: int = 1000) -> None:
+        self.begin_close(timeout_ms)
+        while not self.player.finished:
             self.step(10)
