@@ -1,6 +1,6 @@
 # tigr_rtmp
 
-- [Publish](#publish) - [Play](#play) - [Ingest](#ingest) - [rtmps](#rtmps) - [Sans-IO](#sans-io) - [Limits](#limits)
+- [Publish](#publish) - [Play](#play) - [Ingest](#ingest) - [Relay](#relay) - [rtmps](#rtmps) - [Sans-IO](#sans-io) - [Limits](#limits)
 
 Single threaded and non-blocking. Media bodies are FLV audio/video bodies from `tigr_flv`.
 
@@ -68,6 +68,28 @@ Every publisher is accepted by default and **there is no authentication**. To ch
 `peer.session.auto_accept = False` and answer `EV_PUBLISH` (`e.app`, `e.stream`) with
 `peer.session.accept()` or `peer.session.reject("why")`, then `peer.flush_output()`.
 
+## Relay
+
+Many publishers and players on one port; a player of `app/stream` gets what the publisher of
+that path sends, with metadata, sequence headers and the current group of pictures when it joins
+late. No authentication; the query of the stream name is ignored.
+
+```python
+from tigr_rtmp.relay import Relay
+
+relay: Relay = Relay("0.0.0.0:1935")     # relay.err is "" when listening
+while True:
+    relay.step(10)                        # step(0) never waits
+    for line in relay.take_log():
+        print(line)
+```
+
+A second publisher of a busy path is refused. Players may arrive before the publisher (a
+`Player` still gives up after its own `stall_timeout_ms`). A player that falls behind skips to a
+later keyframe, one that stops reading is dropped. `publishers()`, `players(key)`, `close()`.
+To build your own server, set `peer.session.allow_play = True`, answer `EV_PLAY` and use
+`send_media` / `send_metadata` / `end_play`.
+
 ## rtmps
 
 `tigr_rtmp.rtmps.TlsPublisher(url, config)` and `TlsPlayer(url, config)` have the `Publisher` / `Player` methods; `config` is a
@@ -81,7 +103,7 @@ tigr_tls speaks **TLS 1.3 only**. There is no rtmps ingest adapter.
 
 ## Limits
 
-- The ingest server refuses `play` requests (it does not serve streams).
+- `IngestServer` refuses `play` unless `session.allow_play` is set; the relay has no rtmps.
 - No `user:password@` (authmod) authentication; keys in the stream name or query work.
 - "Simple" handshake only; no RTMPE, RTMPT, Enhanced RTMP negotiation.
 - Name lookup blocks on Windows (tigr_net `resolve_start`); use an IP address to avoid it.

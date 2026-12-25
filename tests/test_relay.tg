@@ -1,0 +1,148 @@
+# Relay with Publisher and Player clients over loopback, all in one thread.
+from testkit import check, check_eq, check_str, b, same, finish
+from tigr_net import now_ms
+from tigr_flv import avc_sequence_header, avc_frame, aac_sequence_header, aac_frame, amf_ecma_array, AmfValue
+from tigr_rtmp import MediaEvent, EV_VIDEO, EV_AUDIO, EV_METADATA, EV_END
+from tigr_rtmp.net import Publisher, Player
+from tigr_rtmp.relay import Relay
+
+def pattern(n: int, seed: int) -> list[u8]:
+    out: list[u8] = []
+    i: int = 0
+    while i < n:
+        out.append(u8((i * 7 + seed) & 255))
+        i += 1
+    return out
+
+class Seen:
+    video: list[int]
+    headers: int
+    meta: int
+    ends: int
+    bytes: int
+
+    def __init__(self) -> None:
+        self.video = []
+        self.headers = 0
+        self.meta = 0
+        self.ends = 0
+        self.bytes = 0
+
+    def take(self, events: list[MediaEvent]) -> None:
+        for e in events:
+            if e.kind == EV_METADATA:
+                self.meta += 1
+            elif e.kind == EV_END:
+                self.ends += 1
+            elif (e.kind == EV_VIDEO or e.kind == EV_AUDIO) and int(e.data[1]) == 0:
+                self.headers += 1
+            elif e.kind == EV_VIDEO:
+                self.video.append(e.timestamp_ms)
+                self.bytes += len(e.data)
+
+def main() -> None:
+    r: Relay = Relay("127.0.0.1:0")
+    check_str(r.err, "", "listen")
+    base: str = "rtmp://127.0.0.1:" + str(r.port) + "/live/"
+    early: Player = Player(base + "tok")
+    other: Player = Player(base + "other")
+    pub: Publisher = Publisher(base + "tok")
+    a: Seen = Seen()
+    o: Seen = Seen()
+    t: int = now_ms()
+    while (not pub.ready() or not early.ready() or not other.ready()) and now_ms() - t < 5000:
+        r.step(1)
+        pub.step(0)
+        a.take(early.step(0))
+        o.take(other.step(0))
+    check(pub.ready() and early.ready() and other.ready(), "all connected " + pub.error() + early.error())
+    check(r.publishers() == ["live/tok"] and r.players("live/tok") == 1, "bookkeeping")
+
+    second: Publisher = Publisher(base + "tok")
+    t = now_ms()
+    while not second.done() and now_ms() - t < 5000:
+        r.step(1)
+        second.step(0)
+    check(second.failed() and "already" in second.error(), "second publisher refused: " + second.error())
+
+    meta: AmfValue = amf_ecma_array()
+    meta.set_num("width", 64.0)
+    pub.send_metadata(meta)
+    pub.send_video(0, avc_sequence_header(b([1, 66, 0, 13])))
+    pub.send_audio(0, aac_sequence_header(b([17, 144])))
+    i: int = 0
+    while i < 25:
+        pub.send_video(i * 33, avc_frame(i % 10 == 0, 0, pattern(20000, i)))
+        pub.send_audio(i * 33, aac_frame(b([1, 2])))
+        r.step(1)
+        pub.step(0)
+        a.take(early.step(0))
+        i += 1
+    t = now_ms()
+    while len(a.video) < 25 and now_ms() - t < 5000:
+        r.step(1)
+        pub.step(0)
+        a.take(early.step(0))
+    check(len(a.video) == 25 and a.headers == 2 and a.meta == 1, "early player got everything " + str(len(a.video)))
+
+    # a late player starts at the last keyframe (frame 20), with headers and metadata
+    late: Player = Player(base + "tok?x=1")
+    l: Seen = Seen()
+    t = now_ms()
+    while len(l.video) < 5 and now_ms() - t < 5000:
+        r.step(1)
+        pub.step(0)
+        a.take(early.step(0))
+        l.take(late.step(0))
+    check(len(l.video) == 5 and l.video[0] == 660 and l.headers == 2 and l.meta == 1, "late player " + str(len(l.video)))
+
+    # a player that stops reading does not hold up the others and is dropped
+    r.stall_timeout_ms = 500
+    idle: Player = Player(base + "tok")
+    t = now_ms()
+    while not idle.ready() and now_ms() - t < 5000:
+        r.step(1)
+        idle.step(0)
+        a.take(early.step(0))
+        l.take(late.step(0))
+    r.clients[len(r.clients) - 1].peer.stall_timeout_ms = 500
+    frames: int = 0
+    before: int = len(a.video)
+    t = now_ms()
+    while frames < 500 and now_ms() - t < 30000:
+        if pub.send_video(1000 + frames * 33, avc_frame(frames % 10 == 0, 0, pattern(65536, 1))):
+            frames += 1
+        r.step(1)
+        pub.step(0)
+        a.take(early.step(0))
+        l.take(late.step(0))
+    t = now_ms()
+    while (len(a.video) - before < 500 or r.players("live/tok") > 2) and now_ms() - t < 10000:
+        r.step(1)
+        pub.step(0)
+        a.take(early.step(0))
+        l.take(late.step(0))
+    check(len(a.video) - before == 500, "fast player unaffected " + str(len(a.video) - before))
+    check_eq(r.players("live/tok"), 2, "stalled player dropped")
+    idle.link.close()
+
+    pub.begin_close()
+    t = now_ms()
+    while (not early.done() or not late.done() or not pub.done()) and now_ms() - t < 8000:
+        r.step(1)
+        pub.step(0)
+        a.take(early.step(0))
+        l.take(late.step(0))
+        o.take(other.step(0))
+    check(early.done() and not early.failed() and a.ends == 1 and l.ends == 1, "players told the stream ended " + early.error())
+    check(len(o.video) == 0 and len(r.publishers()) == 0, "other path got nothing")
+    other.close(200)
+    t = now_ms()
+    while r.connections() > 0 and now_ms() - t < 5000:
+        r.step(10)
+    check_eq(r.connections(), 0, "all connections released")
+    check(len(r.take_log()) >= 5, "log")
+    r.close()
+
+main()
+finish("test_relay")

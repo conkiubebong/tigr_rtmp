@@ -1,10 +1,10 @@
-# Sans-IO ingest server for one publisher connection. feed() what arrives, send
+# Sans-IO server side of one connection: a publisher, or (with allow_play) a player. feed() what arrives, send
 # take_output(), and drain take_events().
 
-from tigr_flv import AmfValue, AmfReader, amf_null, amf_number
-from .chunk import MSG_AUDIO, MSG_VIDEO, MSG_DATA_AMF0, MSG_DATA_AMF3, MSG_COMMAND_AMF0, MSG_COMMAND_AMF3, MSG_AGGREGATE
-from .media import MediaEvent, MediaQueue, EV_PUBLISH, EV_VIDEO, EV_AUDIO, EV_END
-from .core import Core, handshake_block, status_object, HANDSHAKE_SIZE
+from tigr_flv import AmfValue, AmfReader, amf_null, amf_number, amf_string, amf_encode, put_u16, put_u32
+from .chunk import MSG_AUDIO, MSG_VIDEO, MSG_DATA_AMF0, MSG_DATA_AMF3, MSG_COMMAND_AMF0, MSG_COMMAND_AMF3, MSG_AGGREGATE, MSG_USER_CONTROL
+from .media import MediaEvent, MediaQueue, EV_PUBLISH, EV_VIDEO, EV_AUDIO, EV_END, EV_PLAY
+from .core import Core, handshake_block, status_object, HANDSHAKE_SIZE, CSID_CONTROL, CSID_AUDIO, CSID_VIDEO, CSID_DATA
 
 IN_HANDSHAKE: int = 0
 IN_CONNECTING: int = 1
@@ -13,6 +13,7 @@ IN_REQUESTED: int = 3
 IN_PUBLISHING: int = 4
 IN_CLOSED: int = 5
 IN_FAILED: int = 6
+IN_PLAYING: int = 7
 
 class IngestSession:
     """With auto_accept False the caller answers EV_PUBLISH with accept() or reject()."""
@@ -26,6 +27,9 @@ class IngestSession:
     hs: list[u8]
     hs_done: bool
     published: bool
+    allow_play: bool
+    wants_play: bool
+    played: bool
     seed: int
     stream_id: int
 
@@ -40,6 +44,9 @@ class IngestSession:
         self.hs = []
         self.hs_done = False
         self.published = False
+        self.allow_play = False
+        self.wants_play = False
+        self.played = False
         self.seed = seed
         self.stream_id = 1
 
@@ -59,7 +66,9 @@ class IngestSession:
             self.error = why
 
     def _end(self) -> None:
-        if self.state == IN_PUBLISHING:
+        if self.state == IN_PLAYING:
+            self.state = IN_CLOSED
+        elif self.state == IN_PUBLISHING:
             self.queue.events.append(MediaEvent(EV_END))
             self.state = IN_CONNECTED
 
@@ -185,10 +194,32 @@ class IngestSession:
         elif command == "FCUnpublish" or command == "deleteStream" or command == "closeStream":
             self._end()
         elif command == "play":
-            self.reject("playback is not supported")
+            if not self.allow_play:
+                self.reject("playback is not supported")
+                return
+            if self.state != IN_CONNECTED or first == "":
+                self.fail("unexpected play")
+                return
+            self.stream = first
+            self.stream_id = self.core.reader.msg.stream_id
+            self.state = IN_REQUESTED
+            self.wants_play = True
+            p: MediaEvent = MediaEvent(EV_PLAY)
+            p.app = self.app
+            p.stream = self.stream
+            self.queue.events.append(p)
+            if self.auto_accept:
+                self.accept()
 
     def accept(self) -> None:
         if self.state != IN_REQUESTED:
+            return
+        if self.wants_play:
+            self.state = IN_PLAYING
+            self.played = True
+            self.core.send_stream_begin(self.stream_id)
+            self._status("NetStream.Play.Reset", "Reset " + self.stream)
+            self._status("NetStream.Play.Start", "Playing " + self.stream)
             return
         self.state = IN_PUBLISHING
         self.published = True
@@ -201,8 +232,45 @@ class IngestSession:
         """Refuse the publish request; send take_output(), then close the transport."""
         if self.done():
             return
-        args: list[AmfValue] = [amf_null(), status_object("error", "NetStream.Publish.Unauthorized", why)]
+        code: str = "NetStream.Publish.Unauthorized"
+        if self.wants_play:
+            code = "NetStream.Play.Failed"
+        args: list[AmfValue] = [amf_null(), status_object("error", code, why)]
         self.core.command(self.stream_id, "onStatus", 0, args)
         self._end()
         self.state = IN_FAILED
         self.error = "rejected: " + why
+
+    def _status(self, code: str, description: str) -> None:
+        args: list[AmfValue] = [amf_null(), status_object("status", code, description)]
+        self.core.command(self.stream_id, "onStatus", 0, args)
+
+    def send_media(self, kind: int, timestamp_ms: int, body: list[u8]) -> bool:
+        """To a playing client: EV_VIDEO or EV_AUDIO with an FLV body. False unless playing."""
+        if self.state != IN_PLAYING or len(body) > 16777215:
+            return False
+        if kind == EV_VIDEO:
+            self.core.send(CSID_VIDEO, MSG_VIDEO, self.stream_id, timestamp_ms, body)
+        else:
+            self.core.send(CSID_AUDIO, MSG_AUDIO, self.stream_id, timestamp_ms, body)
+        return True
+
+    def send_metadata(self, meta: AmfValue) -> bool:
+        if self.state != IN_PLAYING:
+            return False
+        body: list[u8] = []
+        amf_encode(body, amf_string("onMetaData"))
+        amf_encode(body, meta)
+        self.core.send(CSID_DATA, MSG_DATA_AMF0, self.stream_id, 0, body)
+        return True
+
+    def end_play(self) -> None:
+        """Tell a playing client the stream is over (Stream EOF, Play.UnpublishNotify)."""
+        if self.state != IN_PLAYING:
+            return
+        body: list[u8] = []
+        put_u16(body, 1)
+        put_u32(body, self.stream_id)
+        self.core.send(CSID_CONTROL, MSG_USER_CONTROL, 0, 0, body)
+        self._status("NetStream.Play.UnpublishNotify", self.stream + " is no longer published")
+        self.state = IN_CLOSED

@@ -8,7 +8,7 @@ from .url import RtmpUrl, parse_rtmp_url
 from .publish import PublishSession, PUB_FAILED
 from .media import MediaEvent
 from .play import PlaySession, PLAY_FAILED
-from .ingest import IngestSession, IN_PUBLISHING, IN_CLOSED
+from .ingest import IngestSession, IN_PUBLISHING, IN_CLOSED, IN_PLAYING
 
 class Publisher:
     """One publishing attempt. step() until ready(), then send_video / send_audio; when
@@ -293,7 +293,10 @@ class IngestPeer:
     open_timeout_ms: int
     stall_timeout_ms: int
     started: int
+    closing: int
+    fin_sent: bool
     finished: bool
+    max_pending: int
 
     def __init__(self, conn: Conn, ok: bool) -> None:
         self.link = Link()
@@ -302,7 +305,10 @@ class IngestPeer:
         self.open_timeout_ms = 8000
         self.stall_timeout_ms = 6000
         self.started = now_ms()
+        self.closing = -1
+        self.fin_sent = False
         self.finished = not ok
+        self.max_pending = 1048576
         if ok:
             self.link.adopt(conn)
 
@@ -314,7 +320,7 @@ class IngestPeer:
 
     def step(self, wait_ms: int = 0) -> list[MediaEvent]:
         """Do the I/O that is possible now and return the new events. After done(), error()
-        is "" for a publisher that unpublished and left."""
+        is "" for a publisher that unpublished and left, or a player that left."""
         if self.finished:
             return self.session.take_events()
         if wait_ms > 0:
@@ -325,24 +331,40 @@ class IngestPeer:
         now: int = now_ms()
         if not self.session.done():
             publishing: bool = self.session.state == IN_PUBLISHING
+            playing: bool = self.session.state == IN_PLAYING
             if self.link.eof or self.link.err != "":
-                if self.session.published and not publishing:
-                    self.session.state = IN_CLOSED      # unpublished, then left
+                if playing or (self.session.published and not publishing):
+                    self.session.state = IN_CLOSED      # left after unpublishing or watching
                 else:
                     why: str = self.link.err
                     if why == "":
                         why = "publisher disconnected"
                     self.session.fail(why)
-            elif not self.session.published and now - self.started > self.open_timeout_ms:
+            elif not self.session.published and not self.session.played and now - self.started > self.open_timeout_ms:
                 self.session.fail("timed out before publishing")
             elif publishing and now - self.link.last_read > self.stall_timeout_ms:
                 self.session.fail("publisher stalled (timeout)")
-            elif self.link.pending() > 1048576:
+            elif playing and self.link.pending() > 0 and now - self.link.last_write > self.stall_timeout_ms:
+                self.session.fail("player does not read (timeout)")
+            elif self.link.pending() > self.max_pending and not playing:
                 self.session.fail("publisher does not read")
         if self.session.done():
-            self.close()
+            if self.session.played and self.session.state == IN_CLOSED:
+                self._linger(now)
+            else:
+                self.close()
         return self.session.take_events()
 
+    def _linger(self, now: int) -> None:
+        """Let a player receive the end of its stream: closing with unread data would reset."""
+        if self.closing < 0:
+            self.closing = now + 1000
+        self.flush_output()
+        if self.link.eof or self.link.err != "" or now >= self.closing:
+            self.close()
+        elif self.link.pending() == 0 and not self.fin_sent:
+            self.link.finish_sending()
+            self.fin_sent = True
     def flush_output(self) -> None:
         """Push answers queued by session.accept() / reject() without waiting for step()."""
         self.link.send(self.session.take_output())

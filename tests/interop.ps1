@@ -2,6 +2,7 @@
 #   publish: tigr_rtmp Publisher -> `ffmpeg -listen 1`
 #   ingest:  ffmpeg publisher    -> tigr_rtmp IngestServer
 #   play:    `ffmpeg -listen 1`    -> tigr_rtmp Player
+#   relay:   ffmpeg publisher    -> tigr_rtmp Relay -> ffmpeg and tigr_rtmp players
 #   MediaMTX (-MediaMtx PATH): ffmpeg -> MediaMTX -> Player, and Publisher -> MediaMTX -> Player
 # ffmpeg must decode identical frames from the source and from what arrived.
 # Sibling checkouts tigr_flv, tigr_net, tigr_fs and tigr_win32 are expected next to this repo.
@@ -18,7 +19,7 @@ $work = Join-Path $root 'work\interop'
 New-Item -ItemType Directory -Force $work | Out-Null
 $paths = @('--path', $root)
 foreach ($m in 'tigr_flv', 'tigr_net', 'tigr_fs', 'tigr_win32') { $paths += @('--path', (Join-Path $parent $m)) }
-foreach ($t in 'rtmp_push', 'rtmp_ingest', 'rtmp_pull') {
+foreach ($t in 'rtmp_push', 'rtmp_ingest', 'rtmp_pull', 'rtmp_relay') {
     & $Daomai build "$root\tests\$t.tg" @paths -o "$work\$t.exe"
     if ($LASTEXITCODE -ne 0) { exit 1 }
 }
@@ -98,6 +99,24 @@ foreach ($case in $cases) {
     if (-not (Test-Same "play $name" $src $got)) { $fail++ }
 }
 
+# through the Tigr relay: both players wait for the stream, so each gets all of it
+$src = "$work\av.flv"
+$port++
+$url = "rtmp://127.0.0.1:$port/live/streamkey"
+$got = "$work\relay.ffmpeg.flv"; $got2 = "$work\relay.tigr.flv"
+Remove-Item $got, $got2 -ErrorAction SilentlyContinue
+$srv = Start-Process "$work\rtmp_relay.exe" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$work\relay.log" -ArgumentList "$port"
+Start-Sleep -Milliseconds 500
+$p1 = Start-Process $Ffmpeg -PassThru -WindowStyle Hidden -RedirectStandardError "$work\ffmpeg-relay.log" -ArgumentList "$($log -join ' ') -copyts -i $url -c copy -f flv `"$got`""
+$p2 = Start-Process "$work\rtmp_pull.exe" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$work\pull-relay.log" -ArgumentList "$url `"$got2`""
+Start-Sleep -Milliseconds 1000
+& $Ffmpeg @log -re -i $src -c copy -f flv $url
+if ($LASTEXITCODE -ne 0) { Write-Host "FAIL ffmpeg publisher exit $LASTEXITCODE"; $fail++ }
+foreach ($p in $p1, $p2, $srv) { if (-not $p.WaitForExit(15000)) { $p | Stop-Process -Force; Write-Host 'FAIL relay case did not finish'; $fail++ } }
+Get-Content "$work\relay.log", "$work\pull-relay.log" | ForEach-Object { Write-Host "     $_" }
+if (-not (Test-Same 'relay -> ffmpeg player' $src $got)) { $fail++ }
+if (-not (Test-Same 'relay -> tigr player' $src $got2)) { $fail++ }
+
 # through MediaMTX: the player joins a running stream, so what it gets is a suffix of the source
 if ($MediaMtx) {
     $config = "$work\mediamtx.yml"
@@ -108,7 +127,7 @@ webrtc: false
 srt: false
 moq: false
 rtmp: true
-rtmpAddress: 127.0.0.1:19390
+rtmpAddress: 127.0.0.1:19437
 paths:
   all_others:
 "@
@@ -119,7 +138,7 @@ paths:
         & $Ffmpeg @log -f lavfi -i testsrc2=rate=30 -f lavfi -i sine=sample_rate=48000 -t 10 -s 320x240 -c:v libopenh264 -g 30 -b:v 600k -c:a aac -ac 2 $src
         $all = @{}; foreach ($f in Get-Frames $src) { $all[$f] = $true }
         foreach ($who in 'ffmpeg', 'tigr') {
-            $url = "rtmp://127.0.0.1:19390/live/$who"
+            $url = "rtmp://127.0.0.1:19437/live/$who"
             if ($who -eq 'ffmpeg') { $pub = Start-Process $Ffmpeg -PassThru -WindowStyle Hidden -ArgumentList "$($log -join ' ') -re -i `"$src`" -c copy -f flv $url" }
             else {
                 # "realtime" paces the tags by their timestamps
@@ -137,7 +156,7 @@ paths:
             if ($video.Count -ge 60 -and $unknown.Count -eq 0) { Write-Host "OK   mediamtx, $who publisher ($($video.Count) video frames, all from the source)" }
             else { Write-Host "FAIL mediamtx, $who publisher ($($video.Count) video frames, $($unknown.Count) unknown)"; $fail++ }
         }
-        $out = & "$work\rtmp_pull.exe" rtmp://127.0.0.1:19390/live/nobody "$work\nobody.flv"
+        $out = & "$work\rtmp_pull.exe" rtmp://127.0.0.1:19437/live/nobody "$work\nobody.flv"
         if ($LASTEXITCODE -ne 0) { Write-Host "OK   mediamtx, missing stream refused: $out" } else { Write-Host 'FAIL missing stream accepted'; $fail++ }
     } finally { $mtx | Stop-Process -Force }
 } else { Write-Host 'SKIP MediaMTX cases (-MediaMtx not given)' }

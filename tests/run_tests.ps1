@@ -10,7 +10,7 @@ $work = Join-Path $root 'work'
 New-Item -ItemType Directory -Force $work | Out-Null
 $paths = @('--path', $root, '--path', (Join-Path $parent 'tigr_flv'), '--path', (Join-Path $parent 'tigr_net'))
 $fail = 0
-foreach ($t in 'test_rtmp', 'test_play', 'test_net') {
+foreach ($t in 'test_rtmp', 'test_play', 'test_net', 'test_relay') {
     & $Daomai build "$root\tests\$t.tg" @paths -o "$work\$t.exe"
     if ($LASTEXITCODE -ne 0) { $fail++; continue }
     & "$work\$t.exe"; if ($LASTEXITCODE -ne 0) { $fail++ }

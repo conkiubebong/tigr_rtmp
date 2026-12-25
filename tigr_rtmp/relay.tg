@@ -1,0 +1,313 @@
+# A small live relay: many publishers and players on one port, single threaded and
+# non-blocking. A player of "app/stream" gets what the publisher of the same path sends.
+# There is no authentication: whoever reaches the port can publish and play.
+
+from tigr_net import Poller, READABLE, WRITABLE, sleep_ms
+from tigr_flv import AmfValue, AmfReader, amf_encode
+from .media import MediaEvent, EV_PUBLISH, EV_PLAY, EV_VIDEO, EV_AUDIO, EV_METADATA, EV_END
+from .ingest import IN_PUBLISHING, IN_PLAYING
+from .net import IngestServer, IngestPeer
+
+# A player with more than this queued stops getting frames until it has drained.
+PLAYER_QUEUE_LIMIT: int = 12582912
+# Cache of the current group of pictures, sent to a player that joins mid stream.
+GOP_LIMIT_BYTES: int = 8388608
+GOP_LIMIT_FRAMES: int = 2048
+
+class _Frame:
+    kind: int
+    timestamp_ms: int
+    data: list[u8]
+
+    def __init__(self, kind: int, timestamp_ms: int, data: list[u8]) -> None:
+        self.kind = kind
+        self.timestamp_ms = timestamp_ms
+        self.data = data[0:len(data)]
+
+class _Stream:
+    """One published path."""
+    key: str
+    publisher: int
+    meta: list[u8]
+    video_header: list[u8]
+    audio_header: list[u8]
+    gop: list[_Frame]
+    gop_bytes: int
+    has_video: bool
+    started: bool
+
+    def __init__(self, key: str, publisher: int) -> None:
+        self.key = key
+        self.publisher = publisher
+        self.meta = []
+        self.video_header = []
+        self.audio_header = []
+        self.gop = []
+        self.gop_bytes = 0
+        self.has_video = False
+        self.started = False
+
+class _Client:
+    peer: IngestPeer
+    id: int
+    key: str
+    synced: bool
+
+    def __init__(self, peer: IngestPeer, id: int) -> None:
+        self.peer = peer
+        self.id = id
+        self.key = ""
+        self.synced = False
+
+def _is_sequence_header(kind: int, d: list[u8]) -> bool:
+    if len(d) < 2 or int(d[1]) != 0:
+        return False
+    if kind == EV_VIDEO:
+        return (int(d[0]) & 143) == 7       # AVC, not an enhanced header
+    return (int(d[0]) >> 4) == 10
+
+def _is_keyframe(d: list[u8]) -> bool:
+    return len(d) > 0 and ((int(d[0]) >> 4) & 7) == 1
+
+class Relay:
+    """`err` is "" when listening; call step() from your loop. take_log() tells what happened."""
+    server: IngestServer
+    err: str
+    port: int
+    clients: list[_Client]
+    streams: list[_Stream]
+    log: list[str]
+    next_id: int
+    max_clients: int
+    stall_timeout_ms: int
+
+    def __init__(self, address: str, max_clients: int = 64) -> None:
+        self.server = IngestServer(address)
+        self.err = self.server.err + ""
+        self.port = self.server.port
+        self.clients = []
+        self.streams = []
+        self.log = []
+        self.next_id = 1
+        self.max_clients = max_clients
+        self.stall_timeout_ms = 6000
+
+    def take_log(self) -> list[str]:
+        out: list[str] = []
+        for line in self.log:
+            out.append(line + "")
+        self.log.clear()
+        return out
+
+    def _note(self, line: str) -> None:
+        if len(self.log) < 200:
+            self.log.append(line)
+
+    def connections(self) -> int:
+        return len(self.clients)
+
+    def publishers(self) -> list[str]:
+        """The paths ("app/stream") being published now."""
+        out: list[str] = []
+        for s in self.streams:
+            out.append(s.key + "")
+        return out
+
+    def players(self, key: str) -> int:
+        n: int = 0
+        for c in self.clients:
+            if c.key == key and c.peer.session.state == IN_PLAYING:
+                n += 1
+        return n
+
+    def _stream(self, key: str) -> int:
+        i: int = 0
+        while i < len(self.streams):
+            if self.streams[i].key == key:
+                return i
+            i += 1
+        return -1
+
+    def _wait(self, wait_ms: int) -> None:
+        if self.err != "":
+            sleep_ms(wait_ms)
+            return
+        p: Poller = Poller()
+        p.add(self.server.listener.fd, 0, READABLE)
+        for c in self.clients:
+            interest: int = READABLE
+            if c.peer.link.pending() > 0:
+                interest = READABLE | WRITABLE
+            p.add(c.peer.link.fd(), c.id, interest)
+        p.wait(wait_ms)
+
+    def _accept(self) -> bool:
+        busy: bool = False
+        while len(self.clients) < self.max_clients:
+            peer: IngestPeer = self.server.try_accept()
+            if not peer.ok:
+                break
+            peer.session.allow_play = True
+            peer.session.auto_accept = False
+            peer.stall_timeout_ms = self.stall_timeout_ms
+            self.clients.append(_Client(peer, self.next_id))
+            self.next_id += 1
+            busy = True
+        return busy
+
+    def step(self, wait_ms: int = 0) -> bool:
+        """Accept, read, forward and write whatever is possible now, after waiting at most
+        wait_ms for a socket. True when anything moved."""
+        if self.err != "":
+            if wait_ms > 0:
+                sleep_ms(wait_ms)
+            return False
+        if wait_ms > 0:
+            self._wait(wait_ms)
+        busy: bool = self._accept()
+        i: int = 0
+        while i < len(self.clients):
+            events: list[MediaEvent] = self.clients[i].peer.step(0)
+            for e in events:
+                busy = True
+                self._event(i, e)
+            i += 1
+        k: int = len(self.clients) - 1
+        while k >= 0:
+            if self.clients[k].peer.done():
+                self._drop(k)
+                busy = True
+            k -= 1
+        return busy
+
+    def _event(self, i: int, e: MediaEvent) -> None:
+        if e.kind == EV_PUBLISH:
+            key: str = e.app + "/" + e.stream
+            query: int = key.find("?", 0)
+            if query >= 0:
+                key = key[0:query]
+            if self._stream(key) >= 0:
+                self.clients[i].peer.session.reject("this stream is already being published")
+                self._note("refused a second publisher")
+            else:
+                self.clients[i].key = key + ""
+                self.streams.append(_Stream(key, self.clients[i].id))
+                self.clients[i].peer.session.accept()
+                for c in self.clients:
+                    if c.key == key:
+                        c.synced = True     # waiting players get it from the first frame
+                self._note("publisher started")
+            self.clients[i].peer.flush_output()
+        elif e.kind == EV_PLAY:
+            path: str = e.app + "/" + e.stream
+            cut: int = path.find("?", 0)
+            if cut >= 0:
+                path = path[0:cut]
+            self.clients[i].key = path + ""
+            self.clients[i].peer.session.accept()
+            self._join(i)
+            self._note("player joined")
+        else:
+            s: int = self._stream(self.clients[i].key)
+            if s < 0 or self.streams[s].publisher != self.clients[i].id:
+                return
+            if e.kind == EV_END:
+                self._unpublish(s)
+            elif e.kind == EV_METADATA:
+                body: list[u8] = []
+                amf_encode(body, e.meta)
+                self.streams[s].meta = body
+                for c in self.clients:
+                    if c.key == self.streams[s].key and c.peer.session.state == IN_PLAYING:
+                        c.peer.session.send_metadata(e.meta)
+            elif e.kind == EV_VIDEO or e.kind == EV_AUDIO:
+                self._forward(s, e)
+
+    def _cache(self, s: int, e: MediaEvent) -> None:
+        key: bool = e.kind == EV_VIDEO and _is_keyframe(e.data)
+        if e.kind == EV_VIDEO:
+            self.streams[s].has_video = True
+        if key:
+            self.streams[s].gop.clear()
+            self.streams[s].gop_bytes = 0
+        elif len(self.streams[s].gop) == 0:
+            return                  # nothing to build on until the next keyframe
+        if self.streams[s].gop_bytes + len(e.data) > GOP_LIMIT_BYTES or len(self.streams[s].gop) >= GOP_LIMIT_FRAMES:
+            self.streams[s].gop.clear()
+            self.streams[s].gop_bytes = 0
+            return
+        self.streams[s].gop.append(_Frame(e.kind, e.timestamp_ms, e.data))
+        self.streams[s].gop_bytes += len(e.data)
+
+    def _forward(self, s: int, e: MediaEvent) -> None:
+        header: bool = _is_sequence_header(e.kind, e.data)
+        if header and e.kind == EV_VIDEO:
+            self.streams[s].video_header = e.data[0:len(e.data)]
+            self.streams[s].has_video = True
+        elif header:
+            self.streams[s].audio_header = e.data[0:len(e.data)]
+        else:
+            self._cache(s, e)
+            self.streams[s].started = True
+        video: bool = self.streams[s].has_video
+        key: bool = e.kind == EV_VIDEO and _is_keyframe(e.data)
+        for c in self.clients:
+            if c.key != self.streams[s].key or c.peer.session.state != IN_PLAYING:
+                continue
+            queued: int = c.peer.link.pending()
+            if queued > PLAYER_QUEUE_LIMIT:
+                c.synced = False        # too slow: skip to a later keyframe
+            if header:
+                c.peer.session.send_media(e.kind, e.timestamp_ms, e.data)
+            else:
+                if not c.synced and (not video or (key and queued <= PLAYER_QUEUE_LIMIT // 2)):
+                    c.synced = True
+                if c.synced:
+                    c.peer.session.send_media(e.kind, e.timestamp_ms, e.data)
+            c.peer.flush_output()
+
+    def _join(self, i: int) -> None:
+        """Give a new player the headers and the current group of pictures."""
+        s: int = self._stream(self.clients[i].key)
+        # before the first frame there is nothing to miss; mid stream, wait for a keyframe
+        self.clients[i].synced = s < 0 or not self.streams[s].started
+        if s >= 0:
+            start: int = 0
+            if len(self.streams[s].gop) > 0:
+                start = self.streams[s].gop[0].timestamp_ms
+            if len(self.streams[s].meta) > 0:
+                r: AmfReader = AmfReader(self.streams[s].meta, 0)
+                meta: AmfValue = r.read()
+                self.clients[i].peer.session.send_metadata(meta)
+            if len(self.streams[s].video_header) > 0:
+                self.clients[i].peer.session.send_media(EV_VIDEO, start, self.streams[s].video_header)
+            if len(self.streams[s].audio_header) > 0:
+                self.clients[i].peer.session.send_media(EV_AUDIO, start, self.streams[s].audio_header)
+            for f in self.streams[s].gop:
+                self.clients[i].peer.session.send_media(f.kind, f.timestamp_ms, f.data)
+                self.clients[i].synced = True
+        self.clients[i].peer.flush_output()
+
+    def _unpublish(self, s: int) -> None:
+        for c in self.clients:
+            if c.key == self.streams[s].key and c.peer.session.state == IN_PLAYING:
+                c.peer.session.end_play()
+                c.peer.flush_output()
+        self.streams.pop(s)
+        self._note("publisher ended")
+
+    def _drop(self, i: int) -> None:
+        s: int = self._stream(self.clients[i].key)
+        if s >= 0 and self.streams[s].publisher == self.clients[i].id:
+            self._unpublish(s)
+        why: str = self.clients[i].peer.error()
+        if why != "":
+            self._note("connection closed: " + why)
+        self.clients.pop(i)
+
+    def close(self) -> None:
+        for c in self.clients:
+            c.peer.close()
+        self.clients.clear()
+        self.streams.clear()
+        self.server.close()

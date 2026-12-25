@@ -9,11 +9,12 @@ EV_VIDEO: int = 2
 EV_AUDIO: int = 3
 EV_METADATA: int = 4
 EV_END: int = 5
+EV_PLAY: int = 6
 
 class MediaEvent:
     """EV_VIDEO / EV_AUDIO: `data` is an FLV body and `timestamp_ms` the sender's clock
     with 32-bit wrap-around removed. EV_METADATA: `meta`. EV_END: the stream ended.
-    EV_PUBLISH (ingest only): `app` / `stream`."""
+    EV_PUBLISH / EV_PLAY (server side only): `app` / `stream`."""
     kind: int
     timestamp_ms: int
     data: list[u8]

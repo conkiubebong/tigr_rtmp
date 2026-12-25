@@ -1,0 +1,19 @@
+# Interop tool: relay on a local port until a stream was published and everyone has left.
+#   rtmp_relay PORT
+from sys import argv
+from tigr_rtmp.relay import Relay
+
+def main() -> None:
+    r: Relay = Relay("127.0.0.1:" + argv[1])
+    if r.err != "":
+        raise RuntimeError(r.err)
+    published: bool = False
+    while not published or r.connections() > 0:
+        r.step(10)
+        for line in r.take_log():
+            print(line)
+            if line == "publisher started":
+                published = True
+    r.close()
+
+main()
