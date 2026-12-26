@@ -3,9 +3,9 @@
 RTMP publish and play clients, ingest server and live relay: sans-IO core plus a non-blocking adapter on tigr_net,
 and rtmps through tigr_tls (TLS 1.3). Pure Tigr, single threaded.
 
-Not released yet: build from checkouts.
+Install (brings tigr_flv, tigr_net and tigr_tls):
 
-    daomai build app.tg --path <tigr_rtmp> --path <tigr_flv> --path <tigr_net>
+    daomai install tigr_rtmp
 
 API and examples: [tigr_rtmp/docs](tigr_rtmp/docs/README.md).
 
